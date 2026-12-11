@@ -1,5 +1,6 @@
 const SCHEDULED_WINDOW_NAMES = new Set(['morning', 'afternoon']);
 const { chicagoDateParts, isIsoDate, isIsoDateTime, zonedTimeToUtc } = require('./calendar_contract');
+const { yahooReutersArticleUrl } = require('./news_sources');
 
 const NEWS_COVERAGE_REASON = 'insufficient_qualifying_fresh_coverage';
 const NEWS_COVERAGE_POLICIES = Object.freeze({
@@ -234,15 +235,20 @@ function directReutersArticleUrl(value) {
 }
 
 function verifiedReutersLink(candidate, match) {
-  if (candidate?.sourceLabel !== 'Reuters'
-    || !/^https:\/\/www\.marketscreener\.com\/news\/[^/?#]+/.test(candidate.url)
-    || candidate.publishedAtVerified !== true
-    || !isIsoDateTime(candidate.publishedAt)
-    || typeof match?.headline !== 'string') return '';
+  if (candidate?.sourceLabel !== 'Reuters' || typeof match?.headline !== 'string') return '';
+  const yahooReuters = candidate.provider === 'yahoo-reuters'
+    && yahooReutersArticleUrl(candidate.url)
+    && isIsoDate(candidate.syndicatedPublishedOn);
+  const legacyMarketScreener = /^https:\/\/www\.marketscreener\.com\/news\/[^/?#]+/.test(candidate.url)
+    && candidate.publishedAtVerified === true
+    && isIsoDateTime(candidate.publishedAt);
+  if (!yahooReuters && !legacyMarketScreener) return '';
   const url = directReutersArticleUrl(match.url);
   const originalHeadline = normalizeStoryTitle(candidate.title);
   const foundHeadline = normalizeStoryTitle(match.headline);
-  const publishedDate = new Date(candidate.publishedAt).toISOString().slice(0, 10);
+  const publishedDate = yahooReuters
+    ? candidate.syndicatedPublishedOn
+    : new Date(candidate.publishedAt).toISOString().slice(0, 10);
   if (!url || !originalHeadline || !foundHeadline || reutersArticlePublishedOn(url) !== publishedDate) return '';
   if (originalHeadline === foundHeadline) return url;
 

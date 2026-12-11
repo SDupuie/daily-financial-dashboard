@@ -1134,6 +1134,7 @@ function testApplyPreviewParityAndNoWrites() {
       });
       selected.reutersLink.headline = selected.title;
     }
+    return setReutersCandidate;
   };
   const reutersPreview = setup('reuters-preview', configureReutersLinks);
   const reutersPreviewBefore = directorySnapshot(reutersPreview.dir);
@@ -1184,6 +1185,60 @@ function testApplyPreviewParityAndNoWrites() {
   }
   assert.ok(reutersApplyReport.fallbacks.some((item) => item.path === 'editorialReview.newsSelection.crypto[0].reutersLink'
     && item.reason === 'unverified_reuters_link'));
+
+  const configureYahooReutersLinks = (fixture) => {
+    const setReutersCandidate = configureReutersLinks(fixture);
+    const setYahooCandidate = (section, index, { syndicatedPublishedOn = '2026-07-10', provider = 'yahoo-reuters', ...options } = {}) => {
+      const { candidate } = setReutersCandidate(section, index, {
+        candidateUrl: `https://finance.yahoo.com/news/fixture-${section}-${index}.html`,
+        publishedAtVerified: false,
+        ...options
+      });
+      candidate.provider = provider;
+      candidate.dateSource = 'hosted_syndication';
+      candidate.syndicatedPublishedOn = syndicatedPublishedOn;
+      delete candidate.publishedAt;
+    };
+    setYahooCandidate('stories', 2);
+    setYahooCandidate('stories', 3, {
+      candidateUrl: 'https://finance.yahoo.com/business/articles/fixture-variant.html',
+      headline: `${fixture.selection.stories[3].title} revised wording`,
+      corroboration: { sourceUrl: 'https://example.com/fixture-corroboration', note: 'The same dated report contains the same named parties and figures.' }
+    });
+    setYahooCandidate('stories', 5, { syndicatedPublishedOn: '2026-07-09' });
+    setYahooCandidate('stories', 6, { syndicatedPublishedOn: null });
+    setYahooCandidate('stories', 7, { provider: 'rss' });
+    setYahooCandidate('stories', 8, { candidateUrl: 'https://reader:secret@finance.yahoo.com/news/fixture-unsafe.html' });
+    setYahooCandidate('crypto', 4, { candidateUrl: 'https://finance.yahoo.com/quote/IBIT/' });
+    setYahooCandidate('crypto', 5, { candidateUrl: 'https://finance.yahoo.com.example.org/news/fixture-unsafe.html' });
+    setYahooCandidate('crypto', 6, { candidateUrl: 'https://finance.yahoo.com:8443/news/fixture-unsafe.html' });
+    for (const index of [7, 8]) {
+      setYahooCandidate('crypto', index, { directUrl: 'https://www.reuters.com/business/fixture-yahoo-collision-2026-07-10/' });
+    }
+  };
+  const yahooPreview = setup('yahoo-reuters-preview', configureYahooReutersLinks);
+  const yahooPreviewReport = runPreview(yahooPreview.args, 0);
+  assert.deepEqual(yahooPreviewReport.reutersLinks, { selected: 20, webSearchMatches: 4, preparedDirect: 1, fallback: 15 });
+  const yahooApply = setup('yahoo-reuters-actual', configureYahooReutersLinks);
+  const yahooApplyReport = withScheduledNow(FIXTURE_NOW, () => applyDashboardDataJson(yahooApply.args));
+  assert.deepEqual(yahooPreviewReport, yahooApplyReport, 'Yahoo Reuters claims must have the same Preview and Apply outcomes.');
+  const yahooPublished = readJsonBlock(fs.readFileSync(yahooApply.args.dashboard, 'utf8'), 'dashboard-data');
+  for (const index of [2, 3]) {
+    assert.equal(yahooPublished.stories[index].directReutersUrl, `https://www.reuters.com/world/us/fixture-stories-${index}-2026-07-10`);
+  }
+  for (const [section, indexes] of [['stories', [5, 6, 7, 8]], ['crypto', [4, 5, 6, 7, 8]]]) {
+    const stories = section === 'stories' ? yahooPublished.stories : yahooPublished.crypto.notes;
+    for (const index of indexes) {
+      assert.equal(stories[index].url, yahooApply.payload.editorialReview.newsSelection[section][index].url,
+        `${section}[${index}]: an invalid or colliding Yahoo Reuters claim must preserve its inventory URL.`);
+      assert.equal(Object.hasOwn(stories[index], 'directReutersUrl'), false);
+    }
+  }
+  for (const story of [...yahooPublished.stories.slice(2), ...yahooPublished.crypto.notes.slice(4)]) {
+    if (story.url.includes('marketscreener')) continue;
+    assert.equal(Object.hasOwn(story, 'publishedAt'), false, 'Hosted syndication must not manufacture original publication precision.');
+    assert.equal(Object.hasOwn(story, 'syndicatedPublishedOn'), false, 'The Yahoo UTC date is staging-only link evidence.');
+  }
 }
 
 function testCrossSectionDuplicateFallbackPreservesPriority() {

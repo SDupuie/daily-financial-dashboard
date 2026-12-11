@@ -53,10 +53,6 @@ const APPROVED_NEWS_SOURCES = Object.freeze([
   return Object.freeze({ ...source, domains: Object.freeze(source.domains) });
 }));
 
-const ALPHA_VANTAGE_NEWS_PATHS = Object.freeze([
-  { id: 'alpha-blockchain', provider: 'alpha-vantage', pool: 'cryptoCandidates', topic: 'blockchain' }
-].map((entry) => Object.freeze(entry)));
-
 const STOCKFIT_NEWS_PATHS = Object.freeze([
   { id: 'stockfit-market', provider: 'stockfit', pool: 'generalCandidates', limit: 50 }
 ].map((entry) => Object.freeze(entry)));
@@ -69,7 +65,7 @@ const MARKETAUX_TICKER_NEWS_PATHS = Object.freeze([
 
 const DIRECT_NEWS_FEEDS = Object.freeze([
   { id: 'ap-public', provider: 'ap-public', pool: 'generalCandidates', feedUrl: 'https://apnews.com/news-sitemap-content.xml' },
-  { id: 'marketscreener-reuters', provider: 'marketscreener-reuters', pool: 'generalCandidates', feedUrl: 'https://www.marketscreener.com/news/' },
+  { id: 'yahoo-reuters', provider: 'yahoo-reuters', pool: 'generalCandidates', feedUrl: 'https://finance.yahoo.com/topic/stock-market-news/' },
   { id: 'investing-market', provider: 'rss', pool: 'generalCandidates', feedUrl: 'https://www.investing.com/rss/news_25.rss' },
   { id: 'investing-economy', provider: 'rss', pool: 'generalCandidates', feedUrl: 'https://www.investing.com/rss/news_14.rss' },
   { id: 'investing-indicators', provider: 'rss', pool: 'generalCandidates', feedUrl: 'https://www.investing.com/rss/news_95.rss' },
@@ -77,7 +73,7 @@ const DIRECT_NEWS_FEEDS = Object.freeze([
   { id: 'investing-commodities', provider: 'rss', pool: 'generalCandidates', feedUrl: 'https://www.investing.com/rss/news_11.rss' },
   { id: 'investing-crypto', provider: 'rss', pool: 'cryptoCandidates', feedUrl: 'https://www.investing.com/rss/news_301.rss' },
   { id: 'axios', provider: 'rss', pool: 'generalCandidates', feedUrl: 'https://api.axios.com/feed/' },
-  { id: 'coindesk', provider: 'rss', pool: 'cryptoCandidates', feedUrl: 'https://www.coindesk.com/arc/outboundfeeds/rss/' },
+  { id: 'coindesk', provider: 'rss', pool: 'cryptoCandidates', feedUrl: 'https://feeds.feedburner.com/CoinDesk' },
   { id: 'decrypt', provider: 'rss', pool: 'cryptoCandidates', feedUrl: 'https://decrypt.co/feed' },
   { id: 'crypto-news', provider: 'rss', pool: 'cryptoCandidates', feedUrl: 'https://crypto.news/feed/' },
   { id: 'crypto-slate', provider: 'rss', pool: 'cryptoCandidates', feedUrl: 'https://cryptoslate.com/feed/' },
@@ -86,18 +82,32 @@ const DIRECT_NEWS_FEEDS = Object.freeze([
 
 function newsAcquisitionPaths() {
   return Object.freeze([
-    ...ALPHA_VANTAGE_NEWS_PATHS,
     ...STOCKFIT_NEWS_PATHS,
     ...MARKETAUX_TICKER_NEWS_PATHS,
     ...DIRECT_NEWS_FEEDS
   ]);
 }
 
+// Shared by acquisition and verified Reuters-link checks; ordinary Yahoo
+// candidates keep the broader publisher policy above.
+function yahooReutersArticleUrl(value) {
+  if (typeof value !== 'string') return '';
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.hostname !== 'finance.yahoo.com'
+      || url.username || url.password || url.port || url.search || url.hash
+      || !/^\/(?:news\/[^/]+|(?:[a-z0-9-]+\/)+articles\/[^/]+)\.html$/i.test(url.pathname)) return '';
+    return url.toString();
+  } catch (_error) {
+    return '';
+  }
+}
+
 module.exports = {
   APPROVED_NEWS_SOURCES,
-  ALPHA_VANTAGE_NEWS_PATHS,
   DIRECT_NEWS_FEEDS,
   MARKETAUX_TICKER_NEWS_PATHS,
   STOCKFIT_NEWS_PATHS,
-  newsAcquisitionPaths
+  newsAcquisitionPaths,
+  yahooReutersArticleUrl
 };
