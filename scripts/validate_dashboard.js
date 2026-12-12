@@ -15,6 +15,7 @@ const { validateEarningsWeekPayload } = require('./earnings_week_validation');
 const { futuresStoryPublicationWindow } = require('./news_contract');
 const {
   deriveQuoteRowsFromSeries,
+  configuredChartRows,
   roundChartPayload,
   validateChartPayloadMetadata,
   validateChartSeriesContract
@@ -385,6 +386,7 @@ function validateSeries(errors, series, {
   warnings = errors,
   expectedByTicker,
   expectedSectionByTicker,
+  expectedNameByTicker,
   decodeSeries,
   prefix,
   absentMessage,
@@ -407,9 +409,11 @@ function validateSeries(errors, series, {
     const expectedSource = expectedByTicker.get(ticker);
     if (!expectedSource) errors.push(`${label} ${absentMessage}`);
     const expectedSection = expectedSectionByTicker.get(ticker);
+    const expectedName = expectedNameByTicker?.get(ticker);
     const contract = validateChartSeriesContract(item, expectedSource ? {
       sourceSymbol: expectedSource,
-      section: expectedSection
+      section: expectedSection,
+      name: expectedName
     } : null, {
       label,
       volumeDescription,
@@ -528,6 +532,7 @@ function validateChartPayload(errors, payload, {
   warnings = errors,
   expectedByTicker,
   expectedSectionByTicker,
+  expectedNameByTicker,
   decodeSeries,
   label = '',
   dashboardRows = [],
@@ -544,7 +549,7 @@ function validateChartPayload(errors, payload, {
     if (payload.availability.reason !== 'source_refresh_failed') errors.push(`${prefix}availability.reason must be source_refresh_failed when unavailable.`);
     if (!isIsoDateTime(payload.availability.checkedAt)) errors.push(`${prefix}availability.checkedAt must be an offset-bearing ISO timestamp when unavailable.`);
     if (Array.isArray(payload.series) && payload.series.length) errors.push(`${prefix}series must be empty when chart data is unavailable.`);
-    if (expectedByTicker.size) errors.push(`${prefix}unavailable chart data requires an empty dashboard Tape roster.`);
+    if (dashboardRows.length) errors.push(`${prefix}unavailable chart data requires empty displayed Tape rows.`);
     return { decodedSeries: [], seriesByTicker: new Map() };
   }
   const rangeStartDate = isIsoDate(payload?.range?.startDate) ? payload.range.startDate : '';
@@ -554,6 +559,7 @@ function validateChartPayload(errors, payload, {
     warnings,
     expectedByTicker,
     expectedSectionByTicker,
+    expectedNameByTicker,
     decodeSeries,
     prefix,
     absentMessage,
@@ -620,7 +626,7 @@ function runCompleteTestSuite() {
   delete testEnvironment.EARNINGSAPI_API_KEY;
   // This aggregate command owns focused test ordering; keep callers from
   // launching duplicate dashboard-test processes beside it.
-  for (const file of ['test_news.js', 'test_earnings_week.js', 'test_week_ahead.js', 'test_market_data.js', 'test_dashboard.js']) {
+  for (const file of ['test_news.js', 'test_earnings_week.js', 'test_week_ahead.js', 'test_market_data.js', 'test_response_completion.js', 'test_dashboard.js']) {
     runReadinessCommand(process.execPath, [path.join('scripts', file)], { env: testEnvironment });
   }
   process.stdout.write('Validating the canonical dashboard artifact...\n');
@@ -716,7 +722,7 @@ function chartableRowsFromDashboardHtml(dashboardHtml) {
   return chartableRowsFromDashboardData(JSON.parse(block.content));
 }
 
-function chartExpectationsFromRows(errors, chartableRows) {
+function chartExpectationsFromRows(errors, chartableRows, { configuredNames = false } = {}) {
   const expectedByTicker = new Map(chartableRows.map((row) => [
     String(row?.ticker || '').toUpperCase(),
     String(row?.sourceSymbol || '')
@@ -725,6 +731,9 @@ function chartExpectationsFromRows(errors, chartableRows) {
     String(row?.ticker || '').toUpperCase(),
     String(row?.section || 'tape')
   ]).filter(([ticker]) => ticker));
+  const expectedNameByTicker = new Map((configuredNames ? chartableRows : []).map((row) => [
+    String(row?.ticker || '').toUpperCase(), String(row?.name || '')
+  ]).filter(([ticker, name]) => ticker && name));
   const seenChartableTickers = new Set();
   for (const [index, rowRaw] of chartableRows.entries()) {
     const row = rowRaw && typeof rowRaw === 'object' ? rowRaw : {};
@@ -735,16 +744,17 @@ function chartExpectationsFromRows(errors, chartableRows) {
     }
     seenChartableTickers.add(ticker);
   }
-  return { expectedByTicker, expectedSectionByTicker };
+  return { expectedByTicker, expectedSectionByTicker, expectedNameByTicker };
 }
 
 function validateChartDataPayload(chartableRows, chartData) {
   const errors = [];
-  // Generated chart data must track the dashboard's authoritative ticker-to-sourceSymbol map exactly.
-  const { expectedByTicker, expectedSectionByTicker } = chartExpectationsFromRows(errors, chartableRows);
+  // Keep this helper generic: callers supply the instrument roster for their validation boundary.
+  const { expectedByTicker, expectedSectionByTicker, expectedNameByTicker } = chartExpectationsFromRows(errors, chartableRows);
   const { decodedSeries: series } = validateChartPayload(errors, chartData, {
     expectedByTicker,
     expectedSectionByTicker,
+    expectedNameByTicker,
     decodeSeries: decodeObjectSeries,
     dashboardRows: chartableRows
   });
@@ -754,9 +764,14 @@ function validateChartDataPayload(chartableRows, chartData) {
 function runChartDataValidation(argv) {
   try {
     const args = parseChartDataArgs(argv);
-    const chartableRows = chartableRowsFromDashboardHtml(fs.readFileSync(args.dashboard, 'utf8'));
+    const dashboardRows = chartableRowsFromDashboardHtml(fs.readFileSync(args.dashboard, 'utf8'));
+    const chartableRows = configuredChartRows();
     const chartData = JSON.parse(fs.readFileSync(args.chartData, 'utf8'));
-    const { errors, series } = validateChartDataPayload(chartableRows, chartData);
+    const errors = [];
+    const { expectedByTicker, expectedSectionByTicker, expectedNameByTicker } = chartExpectationsFromRows(errors, chartableRows, { configuredNames: true });
+    const { decodedSeries: series } = validateChartPayload(errors, chartData, {
+      expectedByTicker, expectedSectionByTicker, expectedNameByTicker, decodeSeries: decodeObjectSeries, dashboardRows
+    });
     if (errors.length) {
       console.error('Chart data validation failed:');
       for (const error of errors) console.error(`- ${error}`);
@@ -968,21 +983,23 @@ if (!dashboardScript) {
     validateDashboardRenderSurface(errors, warnings, data, chartData);
 
     if (validationMode === 'staged' && data !== null && typeof data === 'object' && !Array.isArray(data)) {
-      const chartableRows = chartableRowsFromDashboardData(data);
+      const dashboardRows = chartableRowsFromDashboardData(data);
+      const chartableRows = configuredChartRows();
       validateCalendarSectionRanges(errors, data);
       validateEmbeddedWeekAheadContract(errors, data);
       validateEmbeddedEarningsWeekContract(errors, data);
       validateEmbeddedNewsMetadataContract(errors, data, options);
       validateDashboardTapeRows(errors, data);
-      const { expectedByTicker, expectedSectionByTicker } = chartExpectationsFromRows(errors, chartableRows);
+      const { expectedByTicker, expectedSectionByTicker, expectedNameByTicker } = chartExpectationsFromRows(errors, chartableRows, { configuredNames: true });
       if (chartData) {
         validateChartPayload(errors, chartData, {
           warnings,
           expectedByTicker,
           expectedSectionByTicker,
+          expectedNameByTicker,
           decodeSeries: decodeTupleSeries,
           label: 'chart-data',
-          dashboardRows: chartableRows,
+          dashboardRows,
           absentMessage: 'is missing its embedded source mapping.',
           duplicateMessage: 'Duplicate embedded chart series for',
           missingMessage: 'Embedded chart data is missing',

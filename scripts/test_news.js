@@ -33,15 +33,12 @@ const {
   fetchAcquisitionPath,
   fetchArticlePage,
   fetchYahooReuters,
-  fetchReutersSitemapLookup,
   fetchResponse,
   normalizeProviderCandidate,
   parseApNewsSitemap,
   parseYahooReutersListings,
   parseNewsFeed,
-  parseNewsTimestamp,
-  parseReutersNewsSitemap,
-  parseReutersNewsSitemapIndex
+  parseNewsTimestamp
 } = require('./fetch_news_candidates');
 const {
   APPROVED_NEWS_SOURCES,
@@ -354,6 +351,70 @@ async function testMarketauxTickerAcquisition() {
   assert.deepEqual(cappedRequests, [1, 2, 3, 4, 5]);
   assert.equal(capped.items.length, 15);
   assert.equal(capped.error, undefined);
+}
+
+async function testChicagoNewsDateBoundaries() {
+  const marketauxPath = MARKETAUX_TICKER_NEWS_PATHS.find((entry) => entry.ticker === 'IBIT');
+  const yahooPath = {
+    id: 'yahoo-reuters', provider: 'yahoo-reuters', pool: 'generalCandidates',
+    feedUrl: 'https://finance.yahoo.com/topic/stock-market-news/'
+  };
+  const rssPath = { id: 'cnbc', provider: 'rss', pool: 'generalCandidates' };
+  // Synthetic caller fixtures cover both seasons and midnight on either side
+  // of each 2026 DST change; expected UTC instants are independent constants.
+  for (const [date, midnight] of [
+    ['2026-01-15', '2026-01-15T06:00:00'],
+    ['2026-07-15', '2026-07-15T05:00:00'],
+    ['2026-03-08', '2026-03-08T06:00:00'],
+    ['2026-03-09', '2026-03-09T05:00:00'],
+    ['2026-11-01', '2026-11-01T05:00:00'],
+    ['2026-11-02', '2026-11-02T06:00:00']
+  ]) {
+    const eligibleDates = new Set([date]);
+    const marketauxRequests = [];
+    await fetchAcquisitionPath(marketauxPath, {
+      eligibleDates, timeoutMs: 1000, env: { MARKETAUX_API_KEY: 'fixture-key' },
+      fetchPage: async (url) => {
+        marketauxRequests.push(new URL(url).searchParams.get('published_after'));
+        return { json: async () => ({ meta: { found: 0, returned: 0, limit: 3, page: 1 }, data: [] }) };
+      }
+    });
+    assert.deepEqual(marketauxRequests, [midnight], `${date}: Marketaux retains second-precision UTC without a zone suffix.`);
+
+    const boundary = Date.parse(`${midnight}Z`);
+    const timestamps = [-1, 0, 1].map((offset) => new Date(boundary + offset).toISOString());
+    const item = { title: 'Synthetic midnight fixture', url: 'https://www.cnbc.com/midnight-fixture' };
+    for (const [index, publishedAt] of timestamps.entries()) {
+      const candidate = normalizeProviderCandidate({ ...item, publishedAt }, rssPath, eligibleDates);
+      if (index === 0) assert.equal(candidate, null, `${date}: provider date before Chicago midnight is excluded.`);
+      else assert.equal(candidate.publishedOn, date, `${date}: provider date at/after Chicago midnight is retained.`);
+
+      // At the following afternoon's refresh, the tested date is the earliest
+      // eligible day, so the preceding millisecond must also fail page freshness.
+      const asOf = new Date(`${date}T18:00:00Z`);
+      asOf.setUTCDate(asOf.getUTCDate() + 1);
+      const reviewed = await collectNewsCandidates({
+        asOf, acquisitionPaths: [rssPath],
+        fetchPath: async () => ({ items: [{ ...item, publishedAt: `${date}T18:00:00Z` }] }),
+        fetchArticle: async () => ({ publishedAt: new Date(publishedAt), excerpt: 'Synthetic article context.' })
+      });
+      if (index === 0) assert.deepEqual(reviewed.generalCandidates, [], `${date}: stale article-page date is excluded.`);
+      else {
+        assert.equal(reviewed.generalCandidates[0].publishedOn, date);
+        assert.equal(reviewed.generalCandidates[0].publishedAt, publishedAt);
+        assert.equal(reviewed.generalCandidates[0].dateSource, 'article_page');
+      }
+    }
+    const yahooRows = timestamps.map((publishedAt, index) => yahooReutersRow({
+      publishedAt, url: `https://finance.yahoo.com/news/midnight-${index}.html`
+    }));
+    const yahoo = await fetchYahooReuters(yahooPath, {
+      eligibleDates, timeoutMs: 1000,
+      fetchPage: async () => ({ text: async () => yahooReutersPage(yahooRows) })
+    });
+    assert.deepEqual(yahoo.items.map((entry) => entry.publishedAt), timestamps.slice(1),
+      `${date}: Yahoo listing freshness uses the same Chicago midnight boundary.`);
+  }
 }
 
 async function testMarketauxPaginationResponses() {
@@ -788,16 +849,14 @@ async function testFuturesCandidatesUseDisplayedSessionWindow() {
       title: 'Fresh Yahoo Reuters fixture',
       providerSourceName: 'Reuters',
       syndicatedPublishedOn: '2026-07-18',
-      url: 'https://www.reuters.com/markets/us/fresh-yahoo-fixture-2026-07-18/',
-      articleFetchUrl: 'https://finance.yahoo.com/news/fresh-yahoo-fixture.html'
+      url: 'https://finance.yahoo.com/news/fresh-yahoo-fixture.html'
     }, {
       publishedAt: '2026-07-17T15:00:00.000Z',
       publishedAtVerified: true,
       title: 'Stale Yahoo Reuters fixture',
       providerSourceName: 'Reuters',
       syndicatedPublishedOn: '2026-07-17',
-      url: 'https://www.reuters.com/markets/us/stale-yahoo-fixture-2026-07-17/',
-      articleFetchUrl: 'https://finance.yahoo.com/news/stale-yahoo-fixture.html'
+      url: 'https://finance.yahoo.com/news/stale-yahoo-fixture.html'
     }] }),
     fetchArticle: async (candidate) => ({
       finalUrl: candidate.url,
@@ -1136,10 +1195,18 @@ async function testInvestingArticleHelperFirstAttempt() {
     for (const options of [{ timeoutMs: 0 }, { timeoutMs: 1000, maxBodyBytes: 0 }, { timeoutMs: 1000, maxDecodedBytes: -1 }]) {
       await assert.rejects(news.fetchResponse(url, { ...options, impersonate: true }), /positive/);
     }
-    for (const unsafeUrl of ['http://www.investing.com/story', 'https://reader:secret@www.investing.com/story', 'https://www.investing.com:8443/story', 'https://www.cnbc.com/story']) {
+    for (const unsafeUrl of ['http://www.investing.com/story', 'https://reader:secret@www.investing.com/story', 'https://www.investing.com:8443/story', 'https://www.cnbc.com/story',
+      'https://www.crowdfundinsider.com/story', 'https://www.marketscreener.com/story']) {
       await assert.rejects(news.fetchResponse(unsafeUrl, { timeoutMs: 1000, impersonate: true }), /policy|allowed|supported/i);
     }
     assert.equal(calls.length, beforeInvalid, 'Unsafe URLs and invalid limits must fail before starting the helper.');
+    for (const domain of ['apnews.com', 'axios.com', 'investing.com']) {
+      const before = calls.length;
+      await news.fetchResponse(`https://www.${domain}/fixture`, { timeoutMs: 1000, impersonate: true });
+      assert.equal(calls.length, before + 1, `${domain} retains private-helper routing.`);
+      assert.equal(calls.at(-1).args[1], `https://www.${domain}/fixture`);
+      assert.equal(calls.at(-1).kills, 1);
+    }
     await assert.rejects(news.fetchResponse('https://www.investing.com/oversize', {
       timeoutMs: 1000, impersonate: true, maxDecodedBytes: 16
     }), /exceeded 16 decoded bytes/);
@@ -1190,6 +1257,14 @@ function testNewsTimestampParsing() {
     publishedAt: '2026-02-31 09:49:00 GMT',
     publishedAtVerified: true
   }, { id: 'investing-market', provider: 'rss', pool: 'generalCandidates' }, new Set(['2026-03-03'])), null);
+
+  assert.equal(normalizeProviderCandidate({
+    title: 'Provider date-only fixture',
+    url: 'https://www.cnbc.com/2026/07/10/date-only-fixture.html',
+    publishedOn: '2026-07-10'
+  }, {
+    id: 'cnbc', provider: 'rss', pool: 'generalCandidates'
+  }, new Set(['2026-07-10'])), null, 'A provider candidate without a publication timestamp must be rejected.');
 }
 
 function testRssParsing() {
@@ -1268,27 +1343,6 @@ function testApNewsSitemapParsing() {
   }]);
 }
 
-function reutersNewsSitemapEntry({
-  title = 'Reuters fixture headline',
-  url = 'https://www.reuters.com/markets/us/reuters-fixture-2026-07-10/',
-  publishedAt = '2026-07-10T18:30:00.000Z',
-  publicationName = 'Reuters',
-  language = 'en'
-} = {}) {
-  return `<url>
-    <loc>${url}</loc>
-    <news:news>
-      <news:publication><news:name>${publicationName}</news:name><news:language>${language}</news:language></news:publication>
-      <news:publication_date>${publishedAt}</news:publication_date>
-      <news:title><![CDATA[${title}]]></news:title>
-    </news:news>
-  </url>`;
-}
-
-function reutersNewsSitemap(entries) {
-  return `<?xml version="1.0"?><urlset xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">${entries.join('')}</urlset>`;
-}
-
 function yahooReutersRow({
   title = 'Reuters fixture headline',
   url = 'https://finance.yahoo.com/markets/stocks/articles/reuters-fixture-headline.html',
@@ -1306,120 +1360,6 @@ function yahooReutersPage(rows) {
   return `<!doctype html><html><body><script type="application/json" data-sveltekit-fetched data-url="https://nexus-finance-prod.media.yahoo.com/">${JSON.stringify({
     status: 200, body: JSON.stringify({ data: { lightyearList: { main: { edges: rows } } } })
   })}</script></body></html>`;
-}
-
-function testReutersNewsSitemapParsing() {
-  const index = `<?xml version="1.0"?><sitemapindex>
-    <sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml</loc></sitemap>
-    <sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml&amp;from=100</loc></sitemap>
-  </sitemapindex>`;
-  assert.deepEqual(parseReutersNewsSitemapIndex(index), [
-    'https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml&size=100',
-    'https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml&size=100&from=100'
-  ], 'Reuters sitemap slices must explicitly request 100 rows so index offsets do not skip records.');
-  for (const malformed of [
-    undefined,
-    null,
-    42,
-    [],
-    {},
-    '<urlset></urlset>',
-    `<root>${index}</root>`
-  ]) {
-    assert.throws(() => parseReutersNewsSitemapIndex(malformed), /sitemapindex/);
-  }
-  for (const malformed of [
-    '<sitemapindex></sitemapindex>',
-    '<sitemapindex><sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml</loc></sitemap><sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml&amp;from=100</loc></sitemapindex>'
-  ]) {
-    assert.throws(
-      () => parseReutersNewsSitemapIndex(malformed),
-      /malformed sitemap entries/,
-      'Empty or structurally incomplete Reuters indexes must fail acquisition.'
-    );
-  }
-  assert.throws(
-    () => parseReutersNewsSitemapIndex('<sitemapindex><sitemap><loc>https://evil.example/news.xml</loc></sitemap></sitemapindex>'),
-    /invalid page URL/,
-    'Computed sitemap targets must remain on the fixed Reuters endpoint.'
-  );
-  for (const malformedOffsets of [
-    '<sitemapindex><sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml</loc></sitemap><sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml</loc></sitemap></sitemapindex>',
-    '<sitemapindex><sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml</loc></sitemap><sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml&amp;from=200</loc></sitemap></sitemapindex>'
-  ]) {
-    assert.throws(
-      () => parseReutersNewsSitemapIndex(malformedOffsets),
-      /duplicate or non-contiguous/,
-      'Direct Reuters acquisition must not treat duplicate or gapped index offsets as a complete scan.'
-    );
-  }
-
-  const entries = parseReutersNewsSitemap(reutersNewsSitemap([
-    reutersNewsSitemapEntry(),
-    reutersNewsSitemapEntry({
-      title: 'Reuters modified-date fixture',
-      url: 'https://www.reuters.com/markets/us/reuters-modified-date-fixture-2026-07-09/',
-      publishedAt: '2026-07-10T18:30:00.000Z'
-    }),
-    reutersNewsSitemapEntry({ url: 'https://www.reuters.com/fr/affaires/french-fixture-2026-07-10/' }),
-    reutersNewsSitemapEntry({ url: 'https://www.reuters.com/default/legacy-fixture-2024-11-11/', title: 'مثال موروث' }),
-    reutersNewsSitemapEntry({ url: 'https://evil.example/reuters-fixture', title: 'External fixture' }),
-    reutersNewsSitemapEntry({ url: 'https://www.reuters.com/markets/us/undated-fixture/', title: 'Undated fixture' }),
-    reutersNewsSitemapEntry({ publicationName: 'Not Reuters', title: 'Wrong publication fixture' })
-  ]));
-  assert.deepEqual(entries, [{
-    title: 'Reuters fixture headline',
-    url: 'https://www.reuters.com/markets/us/reuters-fixture-2026-07-10',
-    publishedOn: '2026-07-10',
-    language: 'en',
-    publicationName: 'Reuters'
-  }, {
-    title: 'Reuters modified-date fixture',
-    url: 'https://www.reuters.com/markets/us/reuters-modified-date-fixture-2026-07-09',
-    publishedOn: '2026-07-09',
-    language: 'en',
-    publicationName: 'Reuters'
-  }], 'External, undated, and non-English entries must be isolated without discarding valid Reuters lookup entries.');
-
-  assert.equal(normalizeProviderCandidate({
-    title: 'Non-Reuters date-only fixture',
-    url: 'https://www.cnbc.com/2026/07/10/date-only-fixture.html',
-    publishedOn: '2026-07-10'
-  }, {
-    id: 'cnbc', provider: 'rss', pool: 'generalCandidates'
-  }, new Set(['2026-07-10'])), null, 'A provider candidate without a publication timestamp must be rejected.');
-  for (const malformed of [
-    undefined,
-    null,
-    42,
-    [],
-    {},
-    '<sitemapindex></sitemapindex>',
-    `<root>${reutersNewsSitemap([reutersNewsSitemapEntry()])}</root>`
-  ]) {
-    assert.throws(() => parseReutersNewsSitemap(malformed), /urlset/);
-  }
-  for (const malformed of [
-    '<urlset></urlset>',
-    `<urlset>${reutersNewsSitemapEntry().replace('</url>', '')}</urlset>`
-  ]) {
-    assert.throws(
-      () => parseReutersNewsSitemap(malformed),
-      /malformed or no URL entries/,
-      'Empty or structurally incomplete Reuters slices must not pass as successful empty acquisitions.'
-    );
-  }
-  for (const unusable of [
-    reutersNewsSitemap([reutersNewsSitemapEntry().replace('</loc>', '')]),
-    reutersNewsSitemap([reutersNewsSitemapEntry({ publicationName: 'Not Reuters' })])
-  ]) {
-    assert.throws(
-      () => parseReutersNewsSitemap(unusable),
-      /no valid English article entries/,
-      'A Reuters slice with zero usable entries must fail instead of reporting a successful empty acquisition.'
-    );
-  }
-
 }
 
 async function testSharedCryptoPoolPromotion() {
@@ -1440,16 +1380,9 @@ async function testSharedCryptoPoolPromotion() {
   }
 
   const reutersPath = { id: 'yahoo-reuters', provider: 'yahoo-reuters', pool: 'generalCandidates' };
-  const [reutersLookup] = parseReutersNewsSitemap(reutersNewsSitemap([
-    reutersNewsSitemapEntry({
-      title: 'Bitcoin market structure shifts',
-      url: 'https://www.reuters.com/technology/bitcoin-market-structure-2026-07-10/'
-    })
-  ]));
   const reutersCryptoTitle = {
-    title: reutersLookup.title,
-    url: reutersLookup.url,
-    articleFetchUrl: 'https://finance.yahoo.com/news/bitcoin-market-structure-shifts.html',
+    title: 'Bitcoin market structure shifts',
+    url: 'https://finance.yahoo.com/news/bitcoin-market-structure-shifts.html',
     providerSourceName: 'Reuters',
     syndicatedPublishedOn: '2026-07-10',
     publishedAt: '2026-07-10T18:30:00.000Z',
@@ -1481,34 +1414,6 @@ async function testSharedCryptoPoolPromotion() {
     ['Bitcoin adoption expands', 'Bitcoin market structure shifts']
   );
   assert.deepEqual(artifact.futuresCandidates.map((candidate) => candidate.title), ['Token award boosts developer usage']);
-}
-
-async function testReutersNewsSitemapFetchIsolation() {
-  const requests = [];
-  const index = `<?xml version="1.0"?><sitemapindex>
-    <sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml</loc></sitemap>
-    <sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml&amp;from=100</loc></sitemap>
-    <sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml&amp;from=200</loc></sitemap>
-  </sitemapindex>`;
-  const result = await fetchReutersSitemapLookup({
-    timeoutMs: 1000,
-    fetchPage: async (url, requestOptions) => {
-      requests.push(String(url));
-      assert.equal(requestOptions.allowRedirect(new URL(url), new URL(url)), true);
-      assert.equal(requestOptions.allowRedirect(new URL('https://evil.example/news.xml'), new URL(url)), false);
-      if (String(url).includes('news-sitemap-index')) return { text: async () => index };
-      if (String(url).includes('from=100')) {
-        return { text: async () => reutersNewsSitemap([reutersNewsSitemapEntry().replace('</loc>', '')]) };
-      }
-      if (String(url).includes('from=200')) return { url: 'https://evil.example/news.xml', text: async () => reutersNewsSitemap([reutersNewsSitemapEntry()]) };
-      return { text: async () => reutersNewsSitemap([reutersNewsSitemapEntry()]) };
-    }
-  });
-  assert.equal(result.pageCount, 3);
-  assert.equal(result.failedPageCount, 2);
-  assert.match(result.error, /2 of 3 slices failed/);
-  assert.equal(result.entries.length, 1, 'One unavailable slice must not discard entries from valid Reuters slices.');
-  assert.ok(requests.filter((url) => !url.includes('news-sitemap-index')).every((url) => new URL(url).searchParams.get('size') === '100'));
 }
 
 function testYahooReutersListingParsing() {
@@ -1550,25 +1455,31 @@ function testYahooReutersListingParsing() {
     assert.throws(() => parseYahooReutersListings(malformed), /Yahoo|listing|malformed/i);
   }
   const acquisitionPath = { id: 'yahoo-reuters', provider: 'yahoo-reuters', pool: 'generalCandidates' };
-  const item = { ...listing.items[0], url: 'https://www.reuters.com/markets/us/reuters-fixture-2026-07-10/', articleFetchUrl: validUrl, publishedAtVerified: true };
+  const item = { ...listing.items[0], publishedAtVerified: true };
   const candidate = normalizeProviderCandidate(item, acquisitionPath, new Set(['2026-07-10']));
+  assert.equal(candidate.url, validUrl, 'Normalization keeps the discovered hosted URL.');
   assert.equal(candidate.sourceId, 'reuters');
   assert.equal(candidate.sourceLabel, 'Reuters');
   assert.equal(candidate.dateSource, 'hosted_syndication');
   assert.equal(candidate.syndicatedPublishedOn, '2026-07-10');
   assert.equal(candidate.publishedAtVerified, undefined, 'A caller-supplied flag cannot verify hosted precision.');
-  assert.equal(candidate.articleFetchUrl, validUrl);
+  assert.equal(Object.hasOwn(candidate, 'articleFetchUrl'), false);
   assert.equal(JSON.stringify(candidate).includes('articleFetchUrl'), false);
+  const suppliedFetchUrl = normalizeProviderCandidate({ ...item, articleFetchUrl: 'https://evil.example/news/fixture.html' }, acquisitionPath, new Set(['2026-07-10']));
+  assert.equal(suppliedFetchUrl.url, validUrl);
+  assert.equal(Object.hasOwn(suppliedFetchUrl, 'articleFetchUrl'), false, 'A supplied alternate URL cannot change article retrieval.');
   for (const changed of [{ providerSourceName: undefined }, { providerSourceName: 'Yahoo Finance' },
-    { articleFetchUrl: 'https://evil.example/news/fixture.html' },
     { url: 'https://evil.example/news/fixture.html' },
     { url: 'https://finance.yahoo.com/topic/stock-market-news/' },
-    { url: 'https://www.reuters.com/markets/us/incorrect-original-date-2026-07-09/' },
+    { url: 'https://www.reuters.com/markets/us/reuters-fixture-2026-07-10/' },
     { publishedAt: '2026-07-10T18:30:00' }]) {
     assert.equal(normalizeProviderCandidate({ ...item, ...changed }, acquisitionPath, new Set(['2026-07-10'])), null);
   }
   const recomputedDate = normalizeProviderCandidate({ ...item, syndicatedPublishedOn: '2026-07-09' }, acquisitionPath, new Set(['2026-07-10']));
   assert.equal(recomputedDate.syndicatedPublishedOn, '2026-07-10', 'Syndication date is derived from the timestamp rather than trusted caller metadata.');
+  const boundaryDate = normalizeProviderCandidate({ ...item, publishedAt: '2026-07-11T01:30:00Z' }, acquisitionPath, new Set(['2026-07-10']));
+  assert.equal(boundaryDate.publishedOn, '2026-07-10');
+  assert.equal(boundaryDate.syndicatedPublishedOn, '2026-07-11', 'UTC syndication date is independent of Chicago freshness.');
 }
 
 async function testYahooReutersAcquisition() {
@@ -1576,57 +1487,34 @@ async function testYahooReutersAcquisition() {
     id: 'yahoo-reuters', provider: 'yahoo-reuters', pool: 'generalCandidates',
     feedUrl: 'https://finance.yahoo.com/topic/stock-market-news/'
   };
-  const sitemapIndex = `<?xml version="1.0"?><sitemapindex>
-    <sitemap><loc>https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml</loc></sitemap>
-  </sitemapindex>`;
-  const sitemap = reutersNewsSitemap([
-    reutersNewsSitemapEntry({ title: 'Unique mapping fixture', url: 'https://www.reuters.com/markets/us/unique-mapping-fixture-2026-07-10/' }),
-    reutersNewsSitemapEntry({ title: 'Ambiguous mapping fixture', url: 'https://www.reuters.com/markets/us/ambiguous-mapping-fixture-a-2026-07-10/' }),
-    reutersNewsSitemapEntry({ title: 'Ambiguous mapping fixture', url: 'https://www.reuters.com/markets/us/ambiguous-mapping-fixture-b-2026-07-10/' }),
-    reutersNewsSitemapEntry({ title: 'Different day fixture', url: 'https://www.reuters.com/markets/us/different-day-fixture-2026-07-09/' }),
-    reutersNewsSitemapEntry({ title: 'UTC boundary fixture', url: 'https://www.reuters.com/markets/us/utc-boundary-fixture-2026-07-11/' })
-  ]);
-  const titles = ['Unique mapping fixture', 'Ambiguous mapping fixture', 'Missing mapping fixture', 'Different day fixture'];
-  const rows = titles.map((title, index) => yahooReutersRow({ title, url: `https://finance.yahoo.com/news/mapping-${index}.html` }));
-  rows.push(yahooReutersRow({ title: 'UTC boundary fixture', url: 'https://finance.yahoo.com/news/utc-boundary.html', publishedAt: '2026-07-11T01:30:00Z' }));
-  const listingRequests = [];
-  const fetchPage = async (url, requestOptions) => {
-    const requestUrl = new URL(url);
-    if (requestUrl.pathname.includes('news-sitemap-index')) return { text: async () => sitemapIndex };
-    if (requestUrl.hostname === 'www.reuters.com') return { text: async () => sitemap };
-    listingRequests.push(String(url));
-    assert.equal(String(url), acquisitionPath.feedUrl);
-    assert.equal(requestOptions.maxDecodedBytes, 3_000_000);
-    assert.equal(requestOptions.allowRedirect(new URL(url)), true);
-    for (const redirect of ['https://finance.yahoo.com/topic/stock-market-news/?page=2',
-      'https://finance.yahoo.com/news/elsewhere.html', 'https://evil.example/']) {
-      assert.equal(requestOptions.allowRedirect(new URL(redirect)), false);
-    }
-    return { text: async () => yahooReutersPage([...rows, rows[0]]) };
-  };
+  const eligibleRows = [
+    yahooReutersRow(),
+    yahooReutersRow({ title: 'UTC boundary fixture', url: 'https://finance.yahoo.com/news/utc-boundary.html', publishedAt: '2026-07-11T01:30:00Z' })
+  ];
+  const rows = [...eligibleRows, eligibleRows[0],
+    yahooReutersRow({ title: 'Stale listing fixture', url: 'https://finance.yahoo.com/news/stale.html', publishedAt: '2026-07-08T18:30:00Z' }),
+    yahooReutersRow({ title: 'Other provider fixture', url: 'https://finance.yahoo.com/news/other-provider.html', provider: { providerId: 'other.com', displayName: 'Other' } })
+  ];
+  const requests = [];
   const result = await fetchYahooReuters(acquisitionPath, {
-    eligibleDates: new Set(['2026-07-10']), timeoutMs: 1000, fetchPage
-  });
-  assert.deepEqual(listingRequests, [acquisitionPath.feedUrl], 'Yahoo listing acquisition makes one fixed-page request.');
-  assert.equal(result.items.length, titles.length + 1, 'Duplicate hosted URLs are reviewed once.');
-  const byTitle = new Map(result.items.map((item) => [item.title, item]));
-  assert.equal(byTitle.get('Unique mapping fixture').url, 'https://www.reuters.com/markets/us/unique-mapping-fixture-2026-07-10');
-  assert.equal(byTitle.get('Unique mapping fixture').articleFetchUrl, 'https://finance.yahoo.com/news/mapping-0.html');
-  assert.equal(byTitle.get('UTC boundary fixture').url, 'https://www.reuters.com/markets/us/utc-boundary-fixture-2026-07-11',
-    'Lookup matching uses UTC publication day even when Chicago freshness still falls on the prior day.');
-  for (let index = 1; index < titles.length; index++) {
-    assert.equal(byTitle.get(titles[index]).url, `https://finance.yahoo.com/news/mapping-${index}.html`,
-      'Ambiguous, absent, or date-mismatched lookup entries must preserve the hosted URL.');
-  }
-  const unavailableLookup = await fetchYahooReuters(acquisitionPath, {
     eligibleDates: new Set(['2026-07-10']), timeoutMs: 1000,
-    fetchPage: async (url) => {
-      if (new URL(url).hostname === 'www.reuters.com') throw new Error('lookup fixture unavailable');
-      return { text: async () => yahooReutersPage([yahooReutersRow()]) };
+    fetchPage: async (url, requestOptions) => {
+      requests.push(String(url));
+      assert.equal(String(url), acquisitionPath.feedUrl);
+      assert.equal(requestOptions.maxDecodedBytes, 3_000_000);
+      assert.equal(requestOptions.allowRedirect(new URL(url)), true);
+      for (const redirect of ['https://finance.yahoo.com/topic/stock-market-news/?page=2',
+        'https://finance.yahoo.com/news/elsewhere.html', 'https://www.reuters.com/', 'https://evil.example/']) {
+        assert.equal(requestOptions.allowRedirect(new URL(redirect)), false);
+      }
+      return { text: async () => yahooReutersPage(rows) };
     }
   });
-  assert.equal(unavailableLookup.items[0].url, 'https://finance.yahoo.com/markets/stocks/articles/reuters-fixture-headline.html');
-  assert.match(unavailableLookup.error, /Reuters sitemap lookup unavailable: lookup fixture unavailable/);
+  assert.deepEqual(requests, [acquisitionPath.feedUrl], 'Acquisition makes only the fixed Yahoo listing request, with no Reuters lookup.');
+  assert.deepEqual(result, parseYahooReutersListings(yahooReutersPage(eligibleRows)),
+    'Eligible attributed rows retain their Yahoo URLs, listing text, and UTC syndication dates unchanged; duplicate and stale rows are omitted.');
+  assert.ok(result.items.every((item) => !Object.hasOwn(item, 'articleFetchUrl')),
+    'Discovery does not add a second URL to listing rows.');
   for (const emptyRows of [[], [yahooReutersRow({ provider: { providerId: 'other.com', displayName: 'Other' } })],
     [yahooReutersRow({ publishedAt: '2026-07-08T18:30:00Z' })]]) {
     const emptyRequests = [];
@@ -1634,12 +1522,10 @@ async function testYahooReutersAcquisition() {
       eligibleDates: new Set(['2026-07-10']), timeoutMs: 1000,
       fetchPage: async (url) => {
         emptyRequests.push(String(url));
-        assert.equal(String(url), acquisitionPath.feedUrl, 'An empty eligible Reuters listing does not request the optional sitemap lookup.');
         return { text: async () => yahooReutersPage(emptyRows) };
       }
     });
-    assert.deepEqual(empty.items, []);
-    assert.equal(empty.error, undefined);
+    assert.deepEqual(empty, { items: [] });
     assert.deepEqual(emptyRequests, [acquisitionPath.feedUrl]);
   }
   for (const response of [
@@ -1648,34 +1534,43 @@ async function testYahooReutersAcquisition() {
   ]) {
     await assert.rejects(fetchYahooReuters(acquisitionPath, {
       eligibleDates: new Set(['2026-07-10']), timeoutMs: 1000,
-      fetchPage: async (url, options) => new URL(url).hostname === 'www.reuters.com' ? fetchPage(url, options) : response
+      fetchPage: async () => response
     }), /Yahoo|listing|redirect|policy/i);
   }
+  const isolatedRequests = [];
   const isolated = await collectNewsCandidates({
     asOf: new Date('2026-07-10T21:00:00Z'),
     acquisitionPaths: [acquisitionPath, { id: 'cnbc', provider: 'rss', pool: 'generalCandidates' }],
-    fetchPath: async (pathConfig) => {
-      if (pathConfig.id === 'yahoo-reuters') throw new Error('Yahoo listing fixture unavailable');
+    fetchPath: async (pathConfig, options) => {
+      if (pathConfig.id === 'yahoo-reuters') return fetchYahooReuters(pathConfig, {
+        ...options,
+        fetchPage: async (url) => {
+          isolatedRequests.push(String(url));
+          throw new Error('Yahoo listing fixture unavailable');
+        }
+      });
       return { items: [{ title: 'Unaffected publisher fixture', url: 'https://www.cnbc.com/2026/07/10/fixture.html', publishedAt: '2026-07-10T18:00:00Z' }] };
     }, fetchArticle: async () => ({ excerpt: 'Unaffected synthetic article context.' })
   });
+  assert.deepEqual(isolatedRequests, [acquisitionPath.feedUrl], 'A listing failure must not trigger another discovery request.');
   assert.match(isolated.attempts[0].error, /Yahoo listing fixture unavailable/);
-  assert.equal(isolated.generalCandidates[0].title, 'Unaffected publisher fixture');
+  assert.deepEqual(isolated.generalCandidates.map((candidate) => candidate.title), ['Unaffected publisher fixture']);
+  assert.equal(isolated.generalCandidates[0].article.excerpt, 'Unaffected synthetic article context.');
 }
 
-async function testYahooArticleFetchUrlLifecycle() {
+async function testYahooArticleEnrichmentUsesHostedUrl() {
   const acquisitionPath = { id: 'yahoo-reuters', provider: 'yahoo-reuters', pool: 'generalCandidates' };
-  const articleUrl = 'https://finance.yahoo.com/news/hidden-fetch-url-fixture.html';
+  const articleUrl = 'https://finance.yahoo.com/news/hosted-article-fixture.html';
   const prose = 'This synthetic Reuters article provides enough financial context for mechanical article review. '.repeat(15);
   const calls = [];
   const { server, baseUrl } = await startHttpServer((req, res) => {
     calls.push(req.url);
     res.setHeader('Content-Type', 'text/html');
-    res.end(`<article><h1>Hidden fetch URL fixture</h1><meta property="article:published_time" content="2026-07-10T19:30:00Z"><script type="application/ld+json">{"isAccessibleForFree":true}</script><div class="article-body"><p>${prose}</p></div></article>`);
+    res.end(`<article><h1>Hosted article fixture</h1><meta property="article:published_time" content="2026-07-10T19:30:00Z"><script type="application/ld+json">{"isAccessibleForFree":true}</script><div class="article-body"><p>${prose}</p></div></article>`);
   });
   const originalRequest = https.request;
   https.request = (url, options, callback) => {
-    assert.equal(url.hostname, 'finance.yahoo.com', 'Article retrieval must use the hosted copy rather than the mapped Reuters URL.');
+    assert.equal(url.hostname, 'finance.yahoo.com', 'Article retrieval uses the discovered hosted URL.');
     return http.request(new URL(url.pathname, baseUrl), options, callback);
   };
   try {
@@ -1687,26 +1582,27 @@ async function testYahooArticleFetchUrlLifecycle() {
       } },
       acquisitionPaths: [acquisitionPath],
       fetchPath: async () => ({ items: [{
-        title: 'Hidden fetch URL fixture', url: 'https://www.reuters.com/markets/us/reuters-fixture-2026-07-10/',
-        articleFetchUrl: articleUrl, providerSourceName: 'Reuters',
+        title: 'Hosted article fixture', url: articleUrl, providerSourceName: 'Reuters',
         publishedAt: '2026-07-10T18:30:00Z', syndicatedPublishedOn: '2026-07-10', publishedAtVerified: true
       }] }),
       fetchArticle: (candidate, options) => {
-        assert.equal(Object.keys(candidate).includes('articleFetchUrl'), false);
-        assert.equal(candidate.articleFetchUrl, articleUrl);
+        assert.equal(candidate.url, articleUrl);
+        assert.equal(Object.hasOwn(candidate, 'articleFetchUrl'), false);
         return fetchArticlePage(candidate, options);
       }
     });
-    assert.deepEqual(calls, ['/news/hidden-fetch-url-fixture.html'], 'One article GET supplies text, publication metadata, and access evidence.');
+    assert.deepEqual(calls, ['/news/hosted-article-fixture.html'], 'One article GET supplies text, publication metadata, and access evidence.');
     const candidate = artifact.generalCandidates[0];
+    assert.equal(candidate.url, articleUrl);
     assert.equal(candidate.sourceLabel, 'Reuters');
     assert.equal(candidate.dateSource, 'hosted_syndication');
     assert.equal(candidate.syndicatedPublishedOn, '2026-07-10');
     assert.equal(candidate.article.excerpt, prose.trim().slice(0, 1000));
-    assert.equal(candidate.article.paywalled, null, 'A readable Yahoo copy cannot verify access to the Reuters destination.');
+    assert.equal(candidate.article.paywalled, null, 'A free-access marker without full structured article-body evidence does not establish access.');
     assert.equal(candidate.publishedAtVerified, undefined);
     assert.equal(Object.hasOwn(candidate, 'publishedAt'), false, 'Hosted page precision must not become original publication time.');
     assert.equal(JSON.stringify(artifact).includes('articleFetchUrl'), false);
+    assert.equal(Object.hasOwn(candidate, 'articleFetchUrl'), false);
     assert.equal(artifact.futuresCandidates.length, 0);
   } finally {
     https.request = originalRequest;
@@ -2036,8 +1932,7 @@ async function testHostedCandidatesReceiveContextWithoutChangingProvenance() {
   const hostedItems = Array.from({ length: 260 }, (_unused, index) => ({
     publishedAt: new Date(Date.parse('2026-07-10T12:00:00.000Z') + index * 1000).toISOString(),
     title: `Hosted Reuters fixture ${String(index).padStart(3, '0')}`,
-    url: `https://www.reuters.com/markets/us/hosted-reuters-fixture-${String(index).padStart(3, '0')}-2026-07-10/`,
-    articleFetchUrl: `https://finance.yahoo.com/news/hosted-reuters-fixture-${String(index).padStart(3, '0')}.html`,
+    url: `https://finance.yahoo.com/news/hosted-reuters-fixture-${String(index).padStart(3, '0')}.html`,
     providerSourceName: 'Reuters',
     syndicatedPublishedOn: '2026-07-10',
     publishedAtVerified: true
@@ -2324,6 +2219,7 @@ async function main() {
   testMondayMorningFreshnessWindow();
   await testStockfitProviderRequestHeaders();
   await testMarketauxTickerAcquisition();
+  await testChicagoNewsDateBoundaries();
   await testMarketauxPaginationResponses();
   await testMarketauxTickerPriorCardCarryForward();
   testCryptoRssSourceManifest();
@@ -2337,12 +2233,10 @@ async function main() {
   testNewsTimestampParsing();
   testRssParsing();
   testApNewsSitemapParsing();
-  testReutersNewsSitemapParsing();
   testYahooReutersListingParsing();
   await testSharedCryptoPoolPromotion();
-  await testReutersNewsSitemapFetchIsolation();
   await testYahooReutersAcquisition();
-  await testYahooArticleFetchUrlLifecycle();
+  await testYahooArticleEnrichmentUsesHostedUrl();
   await testCryptoSlateArticleFetchUrlLifecycle();
   testArticleRedirectPolicy();
   await testNewsFetchResponseTransport();

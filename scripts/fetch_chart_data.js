@@ -49,6 +49,14 @@ const TREASURY_FIELDS = new Map([
   ['TREASURY:10Y', 'BC_10YEAR'],
   ['TREASURY:30Y', 'BC_30YEAR']
 ]);
+const CONFIGURED_CHART_ROWS = Object.freeze([
+  ['S&P 500', 'SPX', '^GSPC'], ['Nasdaq 100', 'NDX', '^NDX'], ['Dow Industrials', 'DJI', '^DJI'], ['Russell 2000', 'RUT', '^RUT'], ['VIX', 'VIX', '^VIX'],
+  ['2Y–10Y Yield Curve', 'USYC', 'TREASURY:CURVE'], ['3-Month T-Bill', 'UST3M', 'TREASURY:3M'], ['2-Yr Treasury', 'UST2Y', 'TREASURY:2Y'], ['10-Yr Treasury', 'UST10Y', 'TREASURY:10Y'], ['30-Yr Treasury', 'UST30Y', 'TREASURY:30Y'],
+  ['U.S. Dollar', 'UUP', 'UUP'], ['WTI Crude', 'CL', 'CL=F'], ['Gold', 'GC', 'GC=F'], ['Silver', 'SI', 'SI=F'], ['Copper', 'HG', 'HG=F'], ['Brent Crude', 'BZ', 'BZ=F'], ['Natural Gas', 'NG', 'NG=F'],
+  ['Developed ex-U.S.', 'VEA', 'VEA'], ['Emerging Markets', 'VWO', 'VWO'], ['7-10Y Treasury ETF', 'IEF', 'IEF'], ['US Aggregate Bond', 'AGG', 'AGG'], ['IG Corporate Bond', 'LQD', 'LQD'], ['HY Corporate Bond', 'HYG', 'HYG'],
+  ['Communications', 'VOX', 'VOX'], ['Consumer Staples', 'VDC', 'VDC'], ['Discretionary', 'VCR', 'VCR'], ['Energy', 'VDE', 'VDE'], ['Financials', 'VFH', 'VFH'], ['Health Care', 'VHT', 'VHT'], ['Industrials', 'VIS', 'VIS'], ['Materials', 'VAW', 'VAW'], ['Real Estate', 'VNQ', 'VNQ'], ['Semiconductors', 'SMH', 'SMH'], ['Technology', 'VGT', 'VGT'], ['Utilities', 'VPU', 'VPU'],
+  ['Commodity Index', 'DBC', 'DBC'], ['Commodity Strategy', 'PDBC', 'PDBC'], ['MOVE Index', 'MOVE', 'MOVE.INDX'], ['Bitcoin', 'BTC', 'BTC-USD'], ['Ethereum', 'ETH', 'ETH-USD'], ['Solana', 'SOL', 'SOL-USD'], ['XRP', 'XRP', 'XRP-USD'], ['Bitcoin ETF', 'IBIT', 'IBIT'], ['Ethereum ETF', 'ETHA', 'ETHA'], ['Strategy Inc.', 'MSTR', 'MSTR']
+]);
 let envLoaded = false;
 
 function errorStatusCode(error) {
@@ -60,6 +68,7 @@ function errorStatusCode(error) {
 function isRetryableYahooError(error) {
   const statusCode = errorStatusCode(error);
   if ([408, 425, 429, 500, 502, 503, 504].includes(statusCode)) return true;
+  if (typeof error?.transient === 'boolean') return error.transient;
   return /(?:timed out|timeout|ECONNRESET|EAI_AGAIN|ENOTFOUND|socket hang up)/i.test(String(error?.message || ''));
 }
 
@@ -1071,24 +1080,18 @@ function readDashboardData(input) {
   return JSON.parse(singleScriptBlockById(html, 'dashboard-data', { type: 'application/json' }).content);
 }
 
-function readTapeRows(input) {
-  const data = readDashboardData(input);
-  const rows = Array.isArray(data.tape?.rows) ? data.tape.rows : [];
-  if (!rows.length) {
-    throw new Error('dashboard-data tape.rows is empty or missing');
-  }
-  // sourceSymbol is the configured deterministic source key for quote refreshes and embedded chart history.
-  return rows.map((row, index) => ({
-    index,
-    section: 'tape',
-    name: String(row?.name || '').trim(),
-    ticker: String(row?.ticker || '').trim().toUpperCase(),
-    sourceSymbol: String(row?.sourceSymbol || '').trim()
-  })).filter((row) => row.ticker && row.sourceSymbol);
+function configuredChartRows() {
+  return CONFIGURED_CHART_ROWS.map(([name, ticker, sourceSymbol], index) => ({
+    index, section: 'tape', name, ticker, sourceSymbol
+  }));
 }
 
 function readChartableRows(input) {
-  return readTapeRows(input);
+  const data = readDashboardData(input);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('dashboard-data root must be an object');
+  if (!data.tape || typeof data.tape !== 'object' || Array.isArray(data.tape)) throw new Error('dashboard-data tape must be an object');
+  if (!Array.isArray(data.tape.rows)) throw new Error('dashboard-data tape.rows must be an array');
+  return configuredChartRows();
 }
 
 function readEmbeddedChartPayload(input) {
@@ -1139,6 +1142,26 @@ function monthKeysBetween(startDate, endDate) {
 
 function fetchText(url, args, headers = {}) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let responseReceived = false;
+    let body = '';
+    let response;
+    const finishError = (reason) => {
+      if (settled) return;
+      settled = true;
+      const statusCode = Number.isFinite(response?.statusCode) ? response.statusCode : null;
+      const message = String(reason?.message || reason || 'Response body was incomplete');
+      const error = new Error(statusCode === null ? message : `HTTP ${statusCode}: ${message}`);
+      if (statusCode !== null) {
+        error.statusCode = statusCode;
+        error.headers = response.headers || {};
+      }
+      error.transient = statusCode === null || (statusCode >= 200 && statusCode < 300)
+        || [408, 425, 429, 500, 502, 503, 504].includes(statusCode);
+      error.bodyPreview = body.slice(0, 240).trim();
+      if (response?.destroy && !response.destroyed) response.destroy();
+      reject(error);
+    };
     const req = https.get(url, {
       timeout: args.timeoutMs,
       headers: {
@@ -1150,12 +1173,25 @@ function fetchText(url, args, headers = {}) {
         ...headers
       }
     }, (res) => {
-      let body = '';
+      responseReceived = true;
+      response = res;
       res.setEncoding('utf8');
       res.on('data', (chunk) => {
+        if (settled) return;
         body += chunk;
       });
+      res.on('aborted', () => finishError(new Error('Response aborted before completion')));
+      res.on('error', finishError);
+      res.on('close', () => {
+        if (!settled && !res.complete) finishError(new Error('Response closed before completion'));
+      });
       res.on('end', () => {
+        if (settled) return;
+        if (!res.complete) {
+          finishError(new Error('Response ended before completion'));
+          return;
+        }
+        settled = true;
         if (res.statusCode < 200 || res.statusCode >= 300) {
           const error = new Error(`HTTP ${res.statusCode}: ${body.slice(0, 160).trim()}`);
           error.statusCode = res.statusCode;
@@ -1171,7 +1207,14 @@ function fetchText(url, args, headers = {}) {
     req.on('timeout', () => {
       req.destroy(new Error(`Timed out after ${args.timeoutMs}ms`));
     });
-    req.on('error', reject);
+    req.on('error', (error) => {
+      if (settled) return;
+      if (responseReceived) finishError(error);
+      else {
+        settled = true;
+        reject(error);
+      }
+    });
   });
 }
 
@@ -1331,18 +1374,31 @@ function buildChartDataFallback(canonicalChartData, checkedAt = new Date()) {
   if (canonicalChartData?.availability?.status === 'unavailable') return buildUnavailableChartData(checkedAt);
   const timestamp = new Date(checkedAt).toISOString();
   const rounded = roundChartPayload(canonicalChartData);
+  const carriedSeries = [];
+  for (const row of configuredChartRows()) {
+    const prior = (Array.isArray(rounded.series) ? rounded.series : [])
+      .find((item) => String(item?.ticker || '').toUpperCase() === row.ticker);
+    if (!prior || prior.sourceSymbol !== row.sourceSymbol) return buildUnavailableChartData(timestamp);
+    const result = validateChartSeriesContract(prior, { ...row, name: '' });
+    if (result.errors.length) return buildUnavailableChartData(timestamp);
+    const renamed = prior.name !== row.name;
+    const carried = carriedForwardChartSeries({ ...result.series, name: row.name }, timestamp);
+    if (renamed) carried.quoteRevision = timestamp;
+    carriedSeries.push(carried);
+  }
   // Mark the payload and each series stale so renderers and validators cannot
   // treat carried-forward chart history as freshly reviewed market data.
-  return {
+  const fallback = {
     ...rounded,
     availability: {
       status: 'carried_forward',
       reason: 'source_refresh_failed',
       checkedAt: timestamp
     },
-    series: (Array.isArray(rounded.series) ? rounded.series : [])
-      .map((series) => carriedForwardChartSeries(series, timestamp))
+    series: carriedSeries
   };
+  if (validateChartStagingPayload(fallback, configuredChartRows()).length) return buildUnavailableChartData(timestamp);
+  return fallback;
 }
 
 function buildUnavailableChartData(checkedAt = new Date()) {
@@ -1607,6 +1663,8 @@ function validateChartSeriesContract(rawSeries, expectedRow = null, options = {}
   if (sourceItem.realizedPrice !== undefined) errors.push(...validateRealizedPriceOverlay(sourceItem.realizedPrice, ticker, { label: `${label}.realizedPrice` }));
   const expectedSource = String(expectedRow?.sourceSymbol || '');
   if (expectedSource && item.sourceSymbol !== expectedSource) errors.push(`${label}.sourceSymbol must be ${expectedSource}.`);
+  const expectedName = String(expectedRow?.name || '');
+  if (expectedName && item.name !== expectedName) errors.push(`${label}.name must be ${expectedName}.`);
   if (item.providerSymbol !== undefined) {
     errors.push(`${label}.providerSymbol is not supported; use sourceSymbol for provider identity.`);
   }
@@ -2624,9 +2682,12 @@ async function main(argv = process.argv.slice(2), dependencies = {}) {
     const prior = rawCanonicalByTicker.get(tickerKey);
     if (!prior) continue;
     const { realizedPrice, ...corePrior } = prior;
-    const priorValidation = validateChartSeriesContract(corePrior, row, { label: `Prior canonical ${tickerKey}` });
+    const priorValidation = validateChartSeriesContract(corePrior, { ...row, name: '' }, { label: `Prior canonical ${tickerKey}` });
     if (!priorValidation.errors.length) {
       if (realizedPrice !== undefined && REALIZED_PRICE_ASSETS.has(tickerKey)) priorValidation.series.realizedPrice = priorRealizedPriceOverlay(tickerKey, realizedPrice, quoteRevision);
+      const renamed = priorValidation.series.name !== row.name;
+      priorValidation.series.name = row.name;
+      if (renamed) priorValidation.series.quoteRevision = quoteRevision;
       canonicalByTicker.set(tickerKey, priorValidation.series);
       if (tickerKey === 'MOVE') moveHistoryByTicker.set(tickerKey, priorValidation.series);
       continue;
@@ -2666,6 +2727,8 @@ async function main(argv = process.argv.slice(2), dependencies = {}) {
       const { realizedPrice: _unusedOverlay, ...coreItem } = item;
       const refreshedSeries = {
         ...mergeMoveHistory(coreItem, prior, row, startDate, endDate),
+        name: row.name,
+        section: row.section,
         ...(REALIZED_PRICE_ASSETS.has(tickerKey) ? {
           realizedPrice: priorRealizedPriceOverlay(tickerKey, rawCanonicalByTicker.get(tickerKey)?.realizedPrice, quoteRevision)
         } : {}),
@@ -2773,11 +2836,11 @@ module.exports = {
   runChart: main,
   validateChartPayloadMetadata,
   validateChartSeriesContract,
+  configuredChartRows,
   validateChartStagingPayload,
   validateRealizedPriceOverlay,
   readChartableRows,
   readEmbeddedChartPayload,
-  readTapeRows,
   shouldUseFinnhubQuoteFallback,
   supportsFinnhubQuote,
   retryAfterDelayMs,

@@ -162,18 +162,38 @@ function chartUrl(symbol, period1, period2) {
 
 function fetchJson(url, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const req = https.get(url, {
+    let settled = false;
+    let response;
+    let req;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error instanceof Error ? error : new Error(String(error)));
+      if (response && !response.destroyed) response.destroy();
+      if (req && !req.destroyed) req.destroy();
+    };
+    req = https.get(url, {
       timeout: timeoutMs,
       headers: {
         'User-Agent': 'Daily-Financial-Dashboard/1.0'
       }
     }, (res) => {
+      response = res;
       let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => {
-        body += chunk;
+      res.on('error', fail);
+      res.on('aborted', () => fail(new Error('Response aborted before completion.')));
+      res.on('close', () => {
+        if (!res.complete) fail(new Error('Response closed before completion.'));
       });
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { if (!settled) body += chunk; });
       res.on('end', () => {
+        if (settled) return;
+        if (!res.complete) {
+          fail(new Error('Response ended before completion.'));
+          return;
+        }
+        settled = true;
         if (res.statusCode < 200 || res.statusCode >= 300) {
           reject(new Error(`HTTP ${res.statusCode}`));
           return;
@@ -189,7 +209,7 @@ function fetchJson(url, timeoutMs) {
     req.on('timeout', () => {
       req.destroy(new Error(`Timed out after ${timeoutMs}ms`));
     });
-    req.on('error', reject);
+    req.on('error', fail);
   });
 }
 
@@ -203,10 +223,32 @@ function fetchUrl(urlText, timeoutMs) {
       return;
     }
 
+    let settled = false;
+    let response;
+    let req;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error instanceof Error ? error : new Error(String(error)));
+      if (response && !response.destroyed) response.destroy();
+      if (req && !req.destroyed) req.destroy();
+    };
     const client = url.protocol === 'https:' ? https : http;
-    const req = client.get(url, { timeout: timeoutMs }, (res) => {
+    req = client.get(url, { timeout: timeoutMs }, (res) => {
+      response = res;
+      res.on('error', fail);
+      res.on('aborted', () => fail(new Error('Response aborted before completion.')));
+      res.on('close', () => {
+        if (!res.complete) fail(new Error('Response closed before completion.'));
+      });
       res.resume();
       res.on('end', () => {
+        if (settled) return;
+        if (!res.complete) {
+          fail(new Error('Response ended before completion.'));
+          return;
+        }
+        settled = true;
         if (res.statusCode < 200 || res.statusCode >= 300) {
           reject(new Error(`HTTP ${res.statusCode}`));
           return;
@@ -218,7 +260,7 @@ function fetchUrl(urlText, timeoutMs) {
     req.on('timeout', () => {
       req.destroy(new Error(`Timed out after ${timeoutMs}ms`));
     });
-    req.on('error', reject);
+    req.on('error', fail);
   });
 }
 

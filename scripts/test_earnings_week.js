@@ -2,13 +2,18 @@
 
 const assert = require('assert/strict');
 const fs = require('fs');
+const https = require('https');
+const Module = require('module');
+const { EventEmitter } = require('events');
 const os = require('os');
 const path = require('path');
 const {
   EARNINGS_WEEK_SCHEMA_VERSION,
+  actualsObservedAtForRow,
   attachReactions,
   buildEarningsNarrativeSidecar,
   buildEarningsPreparationFallback,
+  clearEarningsNarrative,
   computeEarningsSourceStatus,
   computeEarningsWeekCounts,
   earningsRowKey,
@@ -69,6 +74,18 @@ const {
   writeEarningsGuidanceEvidence
 } = require('./earnings_week_guidance');
 const root = path.resolve(__dirname, '..');
+
+function loadWithPrivateExports(filename, names) {
+  const sourceText = fs.readFileSync(filename, 'utf8').replace(
+    'module.exports = {',
+    `module.exports = { ${names.join(', ')},`
+  );
+  const loaded = new Module(filename, module);
+  loaded.filename = filename;
+  loaded.paths = Module._nodeModulePaths(path.dirname(filename));
+  loaded._compile(sourceText, filename);
+  return loaded.exports;
+}
 
 function profile(symbol, marketCap = 50000000000) {
   return {
@@ -310,6 +327,20 @@ function testMetricComparisonsUseDisplayedPrecision() {
   assert.equal(row.outcome.overall, 'met');
 }
 
+function testActualObservationRule() {
+  const metrics = { eps: { actual: 0 }, revenue: { actual: null } };
+  const prior = { eps: { actual: 0 }, revenue: { actual: null }, actualsObservedAt: '2026-01-06T15:00:00.000Z' };
+  assert.equal(actualsObservedAtForRow(metrics, prior, '2026-01-07T15:00:00.000Z'), prior.actualsObservedAt);
+  assert.equal(actualsObservedAtForRow(metrics, null, '2026-01-07T15:00:00.000Z'), '2026-01-07T15:00:00.000Z');
+  assert.equal(actualsObservedAtForRow(metrics, null, 'not-a-time'), undefined);
+  assert.equal(actualsObservedAtForRow({ eps: { actual: null }, revenue: { actual: null } }, prior, '2026-01-07T15:00:00.000Z'), undefined);
+  const [built] = buildRows([finnhubRow('OBSERVED')], [profile('OBSERVED')], {
+    usListings: [usListing('OBSERVED')],
+    observedAt: '2026-01-07T15:00:00.000Z'
+  });
+  assert.equal(built.actualsObservedAt, '2026-01-07T15:00:00.000Z');
+}
+
 function testUsListingEligibilityUsesExactDirectorySymbol() {
   const directory = finnhubUsSymbolsFromResponse({
     ok: true,
@@ -512,17 +543,38 @@ function testProviderScheduleRetryAndPreparationFallbacks() {
   canonical.summary.counts = computeEarningsWeekCounts(canonical.rows);
 
   const carriedCheckedAt = '2026-01-08T13:00:00.000Z';
-  const carried = buildEarningsPreparationFallback(canonical, canonical.range, {
+  const compactCanonical = publishedCanonicalWeekFixture();
+  const compactScheduled = structuredClone(scheduledCanonicalRows[0]);
+  delete compactScheduled.sourceAudit;
+  compactCanonical.rows.push(compactScheduled);
+  compactCanonical.summary.counts = computeEarningsWeekCounts(compactCanonical.rows);
+  const carried = buildEarningsPreparationFallback(compactCanonical, compactCanonical.range, {
     checkedAt: carriedCheckedAt
   });
   assert.equal(carried.mode, 'carried_forward');
-  assert.equal(carried.week.rows.length, canonical.rows.length);
+  assert.equal(carried.week.rows.length, compactCanonical.rows.length);
   assert.equal(carried.week.generatedAt, carriedCheckedAt);
   assert.equal(carried.week.availability.status, 'carried_forward');
   assert.equal(carried.week.rows.find((row) => row.symbol === 'SCHEDULED').lifecycle, 'awaiting_actual');
-  validateWeekPayload(carried.week);
+  assert.deepEqual(validateEarningsWeekPayload(carried.week, { mode: 'published' }), []);
 
-  const unavailable = buildEarningsPreparationFallback(canonical, {
+  const malformedPrior = structuredClone(compactCanonical);
+  malformedPrior.summary.counts.total += 1;
+  const rejectedPrior = buildEarningsPreparationFallback(malformedPrior, compactCanonical.range, {
+    checkedAt: carriedCheckedAt
+  });
+  assert.equal(rejectedPrior.mode, 'unavailable', 'Published-invalid compact prior data must not be carried forward.');
+
+  const wrongRange = { ...compactCanonical, range: { from: '2026-01-09', to: '2026-01-15' } };
+  const unavailablePrior = { ...compactCanonical, availability: { status: 'unavailable' } };
+  const malformedContainer = { ...compactCanonical, rows: null };
+  for (const prior of [null, undefined, false, [], {}, wrongRange, unavailablePrior, malformedContainer]) {
+    assert.equal(buildEarningsPreparationFallback(prior, compactCanonical.range, {
+      checkedAt: carriedCheckedAt
+    }).mode, 'unavailable', 'Absent, wrong-type, wrong-range, unavailable, and malformed prior states must fail open to unavailable.');
+  }
+
+  const unavailable = buildEarningsPreparationFallback(compactCanonical, {
     from: '2026-01-09',
     to: '2026-01-15'
   }, { checkedAt: '2026-01-09T22:00:00.000Z' });
@@ -578,6 +630,14 @@ function testEmptyEarningsPublicationRecovery() {
 
   const emptySource = { ...source, rows: [] };
   assert.equal(resolve(emptySource, prior), empty, 'A valid empty week remains empty without contradictory row evidence.');
+  const legitimateEmptyApply = { earnings: { week: structuredClone(empty) } };
+  applyEarningsWeek(legitimateEmptyApply, structuredClone(empty), {
+    requireNarrative: false,
+    checkedAt,
+    previousWeek: prior
+  });
+  assert.deepEqual(legitimateEmptyApply.earnings.week.rows, [], 'A legitimate empty week remains empty through Apply without sidecar evidence.');
+  assert.equal(legitimateEmptyApply.earnings.week.availability, undefined);
   const sidecar = { sourceRange: source.range, sourceGeneratedAt: 'older-artifact', rows: [{ symbol: 'VERIFY' }] };
   assert.equal(resolve(emptySource, prior, { narrativeEvidence: sidecar }).availability.status, 'carried_forward');
   assert.equal(resolve(emptySource, null, { narrativeEvidence: sidecar }).availability.status, 'unavailable');
@@ -596,6 +656,27 @@ function testEmptyEarningsPublicationRecovery() {
   assert.deepEqual(nextRangeData.earnings.week.range, filteredSource.range);
   assert.equal(nextRangeData.earnings.week.availability.status, 'unavailable');
   assert.equal(isEmptyEarningsRecoveryWeek(nextRangeData.earnings.week), true);
+
+  const narrativePath = path.resolve(root, 'generated/earnings_narrative.json');
+  const originalExistsSync = fs.existsSync;
+  const originalReadFileSync = fs.readFileSync;
+  try {
+    fs.existsSync = (filePath) => path.resolve(String(filePath)) === narrativePath || originalExistsSync(filePath);
+    fs.readFileSync = (filePath, ...args) => path.resolve(String(filePath)) === narrativePath
+      ? JSON.stringify({ sourceRange: otherRange.range, sourceGeneratedAt: 'older-artifact', rows: [{ symbol: 'VERIFY' }] })
+      : originalReadFileSync(filePath, ...args);
+    const sidecarData = { earnings: { week: structuredClone(prior) } };
+    applyEarningsWeek(sidecarData, { ...empty, rows: [] }, {
+      requireNarrative: false,
+      checkedAt,
+      useSidecarEvidence: true
+    });
+    assert.equal(sidecarData.earnings.week.rows.length, 0, 'A mismatched sidecar must not rescue an empty Apply result.');
+    assert.equal(sidecarData.earnings.week.availability, undefined);
+  } finally {
+    fs.existsSync = originalExistsSync;
+    fs.readFileSync = originalReadFileSync;
+  }
 }
 
 async function testEarningsApiCalendarStopsAfterQuotaResponse() {
@@ -707,6 +788,155 @@ async function testRefreshEarningsApiIsOptIn() {
   assert.equal(Object.values(data.rowDiagnosticsByKey)[0][0].code, 'budget_unavailable');
 }
 
+async function testPaidRefresh429SettlementAndStop() {
+  const filename = path.resolve(__dirname, 'earnings_week.js');
+  const sourceText = fs.readFileSync(filename, 'utf8').replace(
+    'module.exports = {',
+    'module.exports = { fetchEarningsApiCompanyRows,'
+  );
+  const loaded = new Module(filename, module);
+  loaded.filename = filename;
+  loaded.paths = Module._nodeModulePaths(path.dirname(filename));
+  loaded._compile(sourceText, filename);
+  const originalGet = https.get;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dfd-earningsapi-429-'));
+  const usageFile = path.join(dir, 'usage.json');
+  let networkCalls = 0;
+  https.get = (_url, _options, onResponse) => {
+    networkCalls += 1;
+    const request = new EventEmitter();
+    request.setTimeout = () => request;
+    request.destroy = () => request;
+    process.nextTick(() => {
+      const response = new EventEmitter();
+      response.statusCode = 429;
+      response.headers = { 'retry-after': '17' };
+      response.complete = false;
+      response.setEncoding = () => {};
+      response.destroy = () => response;
+      onResponse(response);
+      process.nextTick(() => {
+        response.emit('data', 'rate limited while reading body');
+        response.emit('aborted');
+      });
+    });
+    return request;
+  };
+  try {
+    const sourceWeek = deterministicVerifiedWeekFixture();
+    sourceWeek.rows = ['PAIDONE', 'PAIDTWO'].map((symbol) => ({
+      ...structuredClone(sourceWeek.rows[0]),
+      symbol,
+      company: `${symbol} Inc`,
+      sourceAudit: {
+        ...structuredClone(sourceWeek.rows[0].sourceAudit),
+        selectedSources: {
+          ...sourceWeek.rows[0].sourceAudit.selectedSources,
+          slate: 'alphaVantageCalendar'
+        }
+      }
+    }));
+    const args = {
+      asOf: '2026-01-07T22:00:00.000Z',
+      timeoutMs: 1000,
+      earningsApiUsage: usageFile,
+      earningsApiDailyLimit: 100,
+      earningsApiReserve: 0,
+      useEarningsApi: true
+    };
+    const refreshData = await collectRefreshData(sourceWeek, args, {
+      env: { EARNINGSAPI_API_KEY: 'synthetic-token' },
+      fetchEarningsApiCompanyRows: loaded.exports.fetchEarningsApiCompanyRows,
+      fetchYahooBars: async (symbol) => ({ symbol, ok: true, status: 200, responseMs: 1, bars: [] })
+    });
+    assert.equal(networkCalls, 1, 'HTTP 429 must stop later paid company requests.');
+    const usage = JSON.parse(fs.readFileSync(usageFile, 'utf8'));
+    const entries = Object.values(usage.days);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].calls, 1, 'The attempted paid request is debited once.');
+    assert.equal(entries[0].requests.length, 1, 'The response is recorded on the same request once.');
+    assert.equal(entries[0].requests[0].status, 429);
+    assert.equal(entries[0].requests[0].retryAfter, '17');
+    const failures = Object.values(refreshData.rowDiagnosticsByKey).flat();
+    assert.ok(failures.some((failure) => failure.code === 'provider_rate_limited'));
+  } finally {
+    https.get = originalGet;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function testPaidBuild429ControlsAndAccounting() {
+  const filename = path.resolve(__dirname, 'earnings_week_build.js');
+  const { fetchEarningsApiCompanies } = loadWithPrivateExports(filename, ['fetchEarningsApiCompanies']);
+  const originalGet = https.get;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dfd-earningsapi-build-cases-'));
+  const cases = [
+    { name: 'incomplete 429', status: 429, incomplete: true, expectedCalls: 1 },
+    { name: 'complete 429', status: 429, incomplete: false, expectedCalls: 1 },
+    { name: 'preheader failure', preHeader: true, expectedCalls: 2 },
+    { name: 'incomplete 200', status: 200, incomplete: true, expectedCalls: 2 },
+    { name: 'non-429 failure', status: 503, incomplete: false, expectedCalls: 2 }
+  ];
+  try {
+    for (const scenario of cases) {
+      const usageFile = path.join(dir, `${scenario.name.replaceAll(' ', '-')}.json`);
+      let networkCalls = 0;
+      https.get = (_url, _options, onResponse) => {
+        networkCalls += 1;
+        const request = new EventEmitter();
+        request.setTimeout = () => request;
+        request.destroy = () => request;
+        process.nextTick(() => {
+          if (scenario.preHeader) {
+            request.emit('error', new Error('socket closed before headers'));
+            return;
+          }
+          const response = new EventEmitter();
+          response.statusCode = scenario.status;
+          response.headers = scenario.status === 429 ? { 'retry-after': '11' } : {};
+          response.complete = !scenario.incomplete;
+          response.setEncoding = () => {};
+          response.destroy = () => response;
+          onResponse(response);
+          process.nextTick(() => {
+            response.emit('data', '{"error":"synthetic provider response"}');
+            response.emit(scenario.incomplete ? 'aborted' : 'end');
+          });
+        });
+        return request;
+      };
+      const usage = emptyEarningsApiUsage();
+      const result = await fetchEarningsApiCompanies([
+        { symbol: 'BUILDONE' },
+        { symbol: 'BUILDTWO' }
+      ], {
+        timeoutMs: 1000,
+        earningsApiUsage: usageFile,
+        earningsApiDailyLimit: 100,
+        earningsApiReserve: 0,
+        useEarningsApi: true,
+        skipEarningsApi: false
+      }, 'synthetic-token', usage);
+      assert.equal(networkCalls, scenario.expectedCalls, `${scenario.name}: unexpected paid call continuation`);
+      const entries = Object.values(usage.days);
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0].calls, scenario.expectedCalls, `${scenario.name}: each network attempt must be debited once`);
+      assert.equal(entries[0].requests.length, scenario.expectedCalls, `${scenario.name}: each response must be recorded once`);
+      if (scenario.status === 429) {
+        assert.equal(result.length, 1, `${scenario.name}: stop after the account-wide quota response`);
+        assert.equal(entries[0].requests[0].status, 429);
+        assert.equal(entries[0].requests[0].retryAfter, '11');
+      }
+      if (scenario.preHeader) assert.equal(entries[0].requests[0].status, 0);
+      if (scenario.name === 'incomplete 200') assert.equal(entries[0].requests[0].status, 200);
+      if (scenario.name === 'non-429 failure') assert.equal(entries[0].requests[0].status, 503);
+    }
+  } finally {
+    https.get = originalGet;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function testSecondaryRecoveryAndRevenueComparison() {
   const anchor = finnhubRow('ANCHOR');
   const recoveredFullCalendar = alphaVantageRow('RECOVERFULL');
@@ -815,6 +1045,11 @@ function testZacksPrimaryBuildContract() {
   assert.equal(rows[0].symbol, 'ZZZZ');
   assert.equal(rows[0].reportTiming, 'bmo');
   assert.equal(rows[0].actualsObservedAt, '2026-01-06T15:00:00.000Z');
+  const providerMarkedDays = structuredClone(days);
+  providerMarkedDays[0].eps.rows[0].actualsObservedAt = '2026-01-05T15:00:00.000Z';
+  assert.equal(buildZacksRows(providerMarkedDays, { observedAt: '2026-01-06T15:00:00.000Z' })[0].actualsObservedAt, '2026-01-05T15:00:00.000Z');
+  providerMarkedDays[0].eps.rows[0].actualsObservedAt = 'invalid-provider-time';
+  assert.equal(buildZacksRows(providerMarkedDays, { observedAt: '2026-01-06T15:00:00.000Z' })[0].actualsObservedAt, '2026-01-06T15:00:00.000Z');
   assert.equal(rows[0].marketCap, 150250000000);
   assert.equal(rows[0].revenue.actual, 1250500000);
   assert.equal(rows[0].sourceAudit.zacks.schedule.reportTiming, 'bmo');
@@ -1749,6 +1984,60 @@ function testUnavailableNarrativeDispositionsRequireAuditFields() {
   );
 }
 
+function testClearEarningsNarrativePreservesOnlyPendingReview() {
+  for (const statuses of [
+    ['pending_review', 'pending_review', 'pending_review'],
+    ['verified', 'verified', 'verified'],
+    ['unverified', 'unverified', 'commentary_unavailable'],
+    [undefined, undefined, undefined]
+  ]) {
+    const row = deterministicVerifiedWeekFixture().rows[0];
+    const fields = [
+      [row.outcome, 'guidanceDisposition'],
+      [row.outcome, 'interpretationDisposition'],
+      [row.reaction, 'commentaryDisposition']
+    ];
+    fields.forEach(([owner, field], index) => {
+      if (statuses[index]) owner[field] = { status: statuses[index], reason: `Review ${field}` };
+      else delete owner[field];
+    });
+    const before = structuredClone(row);
+    const cleared = clearEarningsNarrative(row);
+    assert.equal(cleared.outcome.guide, '');
+    assert.equal(cleared.outcome.interpretation, '');
+    assert.equal(cleared.reaction.note, '');
+    const expected = structuredClone(before);
+    expected.outcome.guide = '';
+    expected.outcome.interpretation = '';
+    expected.reaction.note = '';
+    for (const [owner, field] of [
+      [expected.outcome, 'guidanceDisposition'],
+      [expected.outcome, 'interpretationDisposition'],
+      [expected.reaction, 'commentaryDisposition']
+    ]) {
+      if (owner[field]?.status !== 'pending_review') delete owner[field];
+    }
+    assert.deepEqual(cleared, expected, 'Reset must preserve deterministic values and only pending-review dispositions.');
+    assert.deepEqual(row, before, 'Reset must not mutate its input.');
+    assert.notEqual(cleared, row);
+    assert.notEqual(cleared.eps, row.eps);
+    assert.notEqual(cleared.revenue, row.revenue);
+    assert.notEqual(cleared.sourceAudit.selectedSources, row.sourceAudit.selectedSources);
+    if (statuses[0] === 'pending_review') {
+      assert.notEqual(cleared.outcome.guidanceDisposition, row.outcome.guidanceDisposition);
+      assert.notEqual(cleared.outcome.interpretationDisposition, row.outcome.interpretationDisposition);
+      assert.notEqual(cleared.reaction.commentaryDisposition, row.reaction.commentaryDisposition);
+      cleared.outcome.guidanceDisposition.reason = 'Changed guidance review';
+      cleared.outcome.interpretationDisposition.reason = 'Changed interpretation review';
+      cleared.reaction.commentaryDisposition.reason = 'Changed reaction review';
+    }
+    cleared.eps.actual = 999;
+    cleared.revenue.actual = 999;
+    cleared.sourceAudit.selectedSources.slate = 'changed';
+    assert.deepEqual(row, before, 'Nested output changes must remain isolated from the source row.');
+  }
+}
+
 async function testResultRefreshDoesNotRebuildSlate() {
   const rows = buildRows([finnhubRow('REFRESH', {
     reportTiming: 'bmo',
@@ -1816,6 +2105,26 @@ async function testResultRefreshDoesNotRebuildSlate() {
       applied: [{ symbol: 'REFRESH', reportDate: '2026-01-06' }]
     }
   };
+  const untouched = buildRows([finnhubRow('LATER', {
+    reportDate: '2026-01-09',
+    eps: { estimate: 1, actual: null },
+    revenue: { estimate: 1000000000, actual: null }
+  })], [profile('LATER')], { usListings: [usListing('LATER')] })[0];
+  untouched.outcome.guide = 'Later guidance setup.';
+  untouched.outcome.interpretation = 'Later company setup.';
+  untouched.outcome.guidanceDisposition = { status: 'verified' };
+  untouched.outcome.interpretationDisposition = { status: 'verified' };
+  untouched.reaction = {
+    ...source.rows[0].reaction,
+    note: 'Later reaction context.',
+    commentaryDisposition: { status: 'pending_review', reason: 'Awaiting close' }
+  };
+  source.rows.push(untouched);
+  source.rows[0].outcome.guidanceDisposition = { status: 'pending_review', reason: 'Review new guidance' };
+  source.rows[0].outcome.interpretationDisposition = { status: 'verified' };
+  source.rows[0].reaction.commentaryDisposition = { status: 'commentary_unavailable' };
+  source.summary.counts = computeEarningsWeekCounts(source.rows, source.secondaryRecoveryCandidates);
+  const sourceBefore = structuredClone(source);
   const refreshData = {
     finnhubRows: [finnhubRow('REFRESH', {
       reportTiming: 'bmo',
@@ -1850,7 +2159,15 @@ async function testResultRefreshDoesNotRebuildSlate() {
   });
   const awaitingRow = awaitingResult.payload.rows[0];
   assert.equal(awaitingRow.reaction.status, 'awaiting_close');
+  assert.equal(awaitingRow.actualsObservedAt, '2026-01-06T18:00:00.000Z', 'The first actuals observation uses the resolved refresh clock.');
   assert.equal(awaitingRow.lifecycle, 'released_awaiting_close');
+  assert.equal(awaitingResult.changedRows, 1);
+  assert.equal(awaitingRow.outcome.guide, '', 'Reported actuals must clear prior guidance.');
+  assert.deepEqual(awaitingRow.outcome.guidanceDisposition, source.rows[0].outcome.guidanceDisposition);
+  assert.equal(Object.hasOwn(awaitingRow.outcome, 'interpretationDisposition'), false);
+  assert.equal(Object.hasOwn(awaitingRow.reaction, 'commentaryDisposition'), false);
+  assert.deepEqual(awaitingResult.payload.rows[1], untouched, 'A future sibling must retain its full narrative and deterministic state.');
+  assert.deepEqual(source, sourceBefore, 'Refreshing changed rows must not mutate the source week.');
   assert.equal(awaitingRow.outcome.interpretation, '', 'Reported actuals must invalidate pre-release commentary before the close response is available.');
   assert.equal(awaitingRow.reaction.note, '', 'Reported actuals must invalidate the prior reaction commentary before the close response is available.');
 
@@ -1863,10 +2180,13 @@ async function testResultRefreshDoesNotRebuildSlate() {
   assert.equal(result.refreshedRows, 1);
   assert.equal(row.sourceAudit.selectedSources.slate, 'finnhub');
   assert.equal(row.eps.actual, 1.5);
+  assert.equal(row.actualsObservedAt, awaitingRow.actualsObservedAt, 'A same-event correction must retain the first actuals observation.');
   assert.equal(row.revenue.actual, 1250000000);
   assert.equal(row.reaction.status, 'computed');
   assert.equal(row.lifecycle, 'close_available');
   assert.equal(row.sourceStatus, 'verified');
+  assert.equal(row.outcome.guide, '');
+  assert.deepEqual(result.payload.rows[1], untouched);
   assert.equal(row.outcome.interpretation, '', 'Deterministic refresh must invalidate stale narrative.');
   assert.equal(row.reaction.note, '', 'Deterministic refresh must invalidate stale reaction narrative.');
   assert.equal(Object.prototype.hasOwnProperty.call(result.payload, 'narrativeApply'), false);
@@ -2152,22 +2472,8 @@ function testWeekValidatorAcceptsDeterministicVerifiedRow() {
   validateWeekPayload(source);
 }
 
-function publishedWeekFixture() {
-  const source = deterministicVerifiedWeekFixture();
-  const published = structuredClone(source);
-  delete published.narrativeApply;
-  delete published.secondaryRecoveryCandidates;
-  for (const row of published.rows) {
-    delete row.sourceAudit;
-  }
-  published.summary = {
-    counts: computeEarningsWeekCounts(published.rows, [])
-  };
-  return published;
-}
-
 function testPublishedSummaryValidationIsStrict() {
-  const published = publishedWeekFixture();
+  const published = publishedCanonicalWeekFixture();
 
   assert.deepEqual(validateEarningsWeekPayload(published, { mode: 'published' }), []);
 
@@ -2425,6 +2731,7 @@ function testRepeatedEarningsNarrativeResetsSameFieldOnly() {
 async function main() {
   testFinnhubPrimaryAcceptance();
   testMetricComparisonsUseDisplayedPrecision();
+  testActualObservationRule();
   testUsListingEligibilityUsesExactDirectorySymbol();
   testPrimaryScheduleVerification();
   testProviderScheduleRetryAndPreparationFallbacks();
@@ -2433,6 +2740,8 @@ async function main() {
   testAlphaVantageCalendarBackupFlow();
   testSkipEarningsApiDoesNotReadUsageLedger();
   await testRefreshEarningsApiIsOptIn();
+  await testPaidRefresh429SettlementAndStop();
+  await testPaidBuild429ControlsAndAccounting();
   testZacksPrimaryBuildContract();
   testZacksListingFilterUsesFinnhubDirectory();
   testUnknownTimingActualObservationDrivesReactionBasis();
@@ -2455,6 +2764,7 @@ async function main() {
   testWeekValidatorAcceptsDeterministicVerifiedRow();
   testPublishedSummaryValidationIsStrict();
   testResultRefreshWaitsForReportWindow();
+  testClearEarningsNarrativePreservesOnlyPendingReview();
   await testResultRefreshDoesNotRebuildSlate();
   await testManualRecoverySourceAuditRepair();
   await testYahooReactionFetchesSkipRowsWithoutActualsAndPreserveOrder();

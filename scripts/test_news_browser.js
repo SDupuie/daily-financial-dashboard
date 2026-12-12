@@ -21,7 +21,7 @@ function fakeChromium(plans = [{}], launchImplementation) {
     async close() { calls.browserCloses += 1; },
     async newContext(options) {
       const plan = plans[calls.contexts.length] || {};
-      const record = { options, closes: 0, reads: 0, bytes: 0, commands: [] };
+      const record = { options, closes: 0, bytes: 0 };
       calls.contexts.push(record);
       const session = new EventEmitter();
       let navigationReject;
@@ -29,6 +29,7 @@ function fakeChromium(plans = [{}], launchImplementation) {
       let route;
       let stage;
       let requestId;
+      let body;
       let offset = 0;
       let sequence = 0;
       const emitRequest = (target) => {
@@ -42,7 +43,6 @@ function fakeChromium(plans = [{}], launchImplementation) {
         });
       };
       session.send = async (method, params) => {
-        record.commands.push({ method, params });
         if (method === 'Fetch.failRequest') {
           calls.blocked.push(params.requestId);
         } else if (method === 'Fetch.continueRequest') {
@@ -63,12 +63,11 @@ function fakeChromium(plans = [{}], launchImplementation) {
             queueMicrotask(() => emitRequest(new URL(location, url).href));
           }
         } else if (method === 'Fetch.takeResponseBodyAsStream') {
+          body = Buffer.from(route.html || 'Synthetic article fixture.');
           offset = 0;
           return { stream: 'body' };
         } else if (method === 'IO.read') {
-          record.reads += 1;
           if (route.readError) throw new Error(route.readError);
-          const body = Buffer.from(route.html || 'Synthetic article fixture.');
           const chunk = body.subarray(offset, offset + Math.min(params.size, route.chunkBytes || Infinity));
           offset += chunk.length;
           record.bytes += chunk.length;

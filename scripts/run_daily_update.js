@@ -10,8 +10,8 @@ const {
   buildUnavailableChartData,
   buildUnavailableFuturesPayload,
   compactChartPayload,
+  configuredChartRows,
   deriveQuoteRowsFromSeries,
-  readChartableRows,
   roundChartPayload,
   validateChartStagingPayload,
   validateFuturesPayload
@@ -1496,11 +1496,6 @@ function malformedEarningsEditorialFields(candidateWeek, editorialWeek) {
   });
 }
 
-function safeEditorialText(value, fallback) {
-  const text = typeof value === 'string' ? value.trim() : '';
-  return text ? value : fallback;
-}
-
 function sanitizeOpening(editorial) {
   // Opening is a handoff-editing target; Apply Handoff salvages valid copy instead of blocking publication.
   const opening = {};
@@ -2128,7 +2123,7 @@ function applyChartDataJson(args) {
   const currentChartData = roundChartPayload(readJsonBlock(html, 'chart-data'));
   let chartData;
   try {
-    chartData = readValidatedChartStagingPayload(args.applyChartDataJson, dashboardData.tape?.rows || [], 'Chart focused apply input', { requireSeries: true });
+    chartData = readValidatedChartStagingPayload(args.applyChartDataJson, configuredChartRows(), 'Chart focused apply input', { requireSeries: true });
     assertChartSeriesRevisions(currentChartData, chartData, 'Chart focused apply input');
   } catch (error) {
     process.stderr.write(`Chart focused apply input was unusable; carrying validated chart data: ${error.message}\n`);
@@ -2167,7 +2162,17 @@ function mergeChartDataJson(args) {
   let incomingChartData;
   let chartData;
   try {
-    incomingChartData = readValidatedChartStagingPayload(args.mergeChartDataJson, [], 'Chart merge input', { requireSeries: true });
+    const expectedRows = configuredChartRows();
+    const expectedByTicker = new Map(expectedRows.map((row) => [row.ticker, row]));
+    incomingChartData = readJson(args.mergeChartDataJson);
+    const incomingRows = (Array.isArray(incomingChartData?.series) ? incomingChartData.series : []).map((series) => {
+      const ticker = String(series?.ticker || '').trim().toUpperCase();
+      const row = expectedByTicker.get(ticker);
+      if (!row) throw new Error(`Chart merge input has an unconfigured ticker ${ticker || '(missing)'}.`);
+      return row;
+    });
+    assertValidChartStagingPayload(incomingChartData, incomingRows, 'Chart merge input', { requireSeries: true });
+    incomingChartData = roundChartPayload(incomingChartData);
     const incomingByTicker = new Map(incomingChartData.series.map((series) => [String(series?.ticker || '').toUpperCase(), series]));
     const existingTickers = new Set();
     const series = existingChartData.series.map((series) => {
@@ -2178,6 +2183,8 @@ function mergeChartDataJson(args) {
     for (const [ticker, item] of incomingByTicker.entries()) {
       if (!existingTickers.has(ticker)) series.push(item);
     }
+    series.sort((left, right) => (expectedByTicker.get(String(left?.ticker || '').toUpperCase())?.index ?? expectedRows.length)
+      - (expectedByTicker.get(String(right?.ticker || '').toUpperCase())?.index ?? expectedRows.length));
     chartData = {
       ...existingChartData,
       generatedAt: incomingChartData.generatedAt || scheduledNow().toISOString(),
@@ -2186,7 +2193,7 @@ function mergeChartDataJson(args) {
     const availability = mergedChartAvailability(existingChartData, incomingChartData, series);
     if (availability) chartData.availability = availability;
     else delete chartData.availability;
-    assertValidChartStagingPayload(chartData, dashboardData.tape?.rows || [], 'Completed Chart merge');
+    assertValidChartStagingPayload(chartData, expectedRows, 'Completed Chart merge');
     assertChartSeriesRevisions(existingChartData, chartData, 'Completed Chart merge');
   } catch (error) {
     process.stderr.write(`Chart merge input was unusable; retaining validated chart data: ${error.message}\n`);
@@ -2338,10 +2345,10 @@ async function main() {
         return payload;
       },
       validateFresh: (payload) => [
-        ...validateChartStagingPayload(payload, readChartableRows(args.sourceDashboard)),
+        ...validateChartStagingPayload(payload, configuredChartRows()),
         ...chartSeriesRevisionErrors(canonicalChartData, payload)
       ],
-      validateFallback: (payload) => validateChartStagingPayload(payload, readChartableRows(args.sourceDashboard)),
+      validateFallback: (payload) => validateChartStagingPayload(payload, configuredChartRows()),
       buildUnavailable: () => buildUnavailableChartData(checkedAt)
     }
   );
@@ -2472,7 +2479,7 @@ async function main() {
     readFresh: () => readJson(EARNINGS_WEEK_PATH),
     readFreshOnError: () => readCurrentEarningsWeekArtifact(earningsRange, checkedAt),
     validateFresh: (payload) => validateEarningsWeekPayload(payload),
-    validateFallback: (payload) => validateEarningsWeekPayload(payload.week),
+    validateFallback: (payload) => validateEarningsWeekPayload(payload.week, { mode: 'published' }),
     buildUnavailable: () => buildEarningsPreparationFallback(null, earningsRange, { checkedAt })
   });
   if (earningsPreparation.error) {

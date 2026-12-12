@@ -28,25 +28,51 @@ function finnhubApiKey(environment = process.env, envFile = DEFAULT_ENV_FILE) {
 
 function requestJson(url, timeoutMs = REQUEST_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const request = https.get(url, {
+    let settled = false;
+    let response;
+    let request;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error instanceof Error ? error : new Error(String(error)));
+      if (response && !response.destroyed) response.destroy();
+      if (request && !request.destroyed) request.destroy();
+    };
+    request = https.get(url, {
       headers: {
         Accept: 'application/json',
         'User-Agent': 'DailyFinancialDashboard/1.0'
       },
       timeout: timeoutMs
-    }, (response) => {
+    }, (incomingResponse) => {
+      // Keep the response reference before reading so every failure can stop
+      // buffering and settle even when the peer disconnects mid-body.
+      const res = incomingResponse;
+      response = res;
       const chunks = [];
       let size = 0;
-      response.on('data', (chunk) => {
+      res.on('error', fail);
+      res.on('aborted', () => fail(new Error('Finnhub market holiday response aborted before completion.')));
+      res.on('close', () => {
+        if (!res.complete) fail(new Error('Finnhub market holiday response closed before completion.'));
+      });
+      res.on('data', (chunk) => {
+        if (settled) return;
         size += chunk.length;
         if (size > RESPONSE_LIMIT_BYTES) {
-          request.destroy(new Error('Finnhub market holiday response exceeded 128 KiB.'));
+          fail(new Error('Finnhub market holiday response exceeded 128 KiB.'));
           return;
         }
         chunks.push(chunk);
       });
-      response.on('end', () => {
-        const status = Number(response.statusCode) || 0;
+      res.on('end', () => {
+        if (settled) return;
+        if (!res.complete) {
+          fail(new Error('Finnhub market holiday response ended before completion.'));
+          return;
+        }
+        settled = true;
+        const status = Number(res.statusCode) || 0;
         if (status < 200 || status >= 300) {
           reject(new Error(`Finnhub market holiday request failed with HTTP ${status}.`));
           return;
@@ -58,8 +84,8 @@ function requestJson(url, timeoutMs = REQUEST_TIMEOUT_MS) {
         }
       });
     });
-    request.on('timeout', () => request.destroy(new Error('Finnhub market holiday request timed out.')));
-    request.on('error', reject);
+    request.on('timeout', () => fail(new Error('Finnhub market holiday request timed out.')));
+    request.on('error', fail);
   });
 }
 

@@ -7,6 +7,7 @@ const { atomicWriteJson } = require('./staging_writer');
 const { mapConcurrent, withRetry } = require('./fetch_concurrency');
 const {
   EARNINGS_WEEK_SCHEMA_VERSION,
+  actualsObservedAtForRow,
   attachReactions,
   combinedOutcome,
   computeEarningsSourceStatus,
@@ -293,6 +294,7 @@ function fetchJson(url, args, headers = {}) {
   // bad source can become row-level audit rather than aborting the whole slate.
   return new Promise((resolve) => {
     const started = Date.now();
+    let failReceivedResponse = null;
     const req = https.get(url, {
       timeout: args.timeoutMs,
       headers: {
@@ -302,28 +304,31 @@ function fetchJson(url, args, headers = {}) {
       }
     }, (res) => {
       let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => body += chunk);
-      res.on('end', () => {
+      let settled = false;
+      const finish = (failure = '') => {
+        if (settled) return;
+        settled = true;
+        req.setTimeout(0);
+        if (failure) {
+          resolve({ ok: false, status: res.statusCode ?? 0, ms: Date.now() - started, headers: res.headers || {}, data: null, parseError: failure, bodyPreview: '' });
+          res.destroy();
+          return;
+        }
         let data = null;
         let parseError = '';
-        try {
-          data = JSON.parse(body);
-        } catch (error) {
-          parseError = error.message;
-        }
-        resolve({
-          ok: res.statusCode >= 200 && res.statusCode < 300 && !parseError,
-          status: res.statusCode,
-          ms: Date.now() - started,
-          headers: res.headers || {},
-          data,
-          parseError,
-          bodyPreview: parseError ? body.slice(0, 240) : ''
-        });
-      });
+        try { data = JSON.parse(body); } catch (error) { parseError = error.message; }
+        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300 && !parseError, status: res.statusCode, ms: Date.now() - started, headers: res.headers || {}, data, parseError, bodyPreview: parseError ? body.slice(0, 240) : '' });
+      };
+      failReceivedResponse = finish;
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { if (!settled) body += chunk; });
+      res.on('aborted', () => finish('response aborted before the body completed'));
+      res.on('error', (error) => finish(error.message || 'response error'));
+      res.on('end', () => finish(res.complete === false ? 'response ended before the body completed' : ''));
+      res.on('close', () => { if (!settled && !res.complete) finish('response closed before the body completed'); });
     });
     req.on('error', (error) => {
+      if (failReceivedResponse) return failReceivedResponse(error.message);
       resolve({
         ok: false,
         status: 0,
@@ -341,6 +346,7 @@ function fetchJson(url, args, headers = {}) {
 function fetchText(url, args, headers = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
+    let failReceivedResponse = null;
     const req = https.get(url, {
       timeout: args.timeoutMs,
       headers: {
@@ -350,20 +356,28 @@ function fetchText(url, args, headers = {}) {
       }
     }, (res) => {
       let body = '';
+      let settled = false;
+      const finish = (failure = '') => {
+        if (settled) return;
+        settled = true;
+        req.setTimeout(0);
+        if (failure) {
+          resolve({ ok: false, status: res.statusCode ?? 0, ms: Date.now() - started, headers: res.headers || {}, body: '', error: failure });
+          res.destroy();
+          return;
+        }
+        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, ms: Date.now() - started, headers: res.headers || {}, body, error: res.statusCode >= 200 && res.statusCode < 300 ? '' : body.slice(0, 240) });
+      };
+      failReceivedResponse = finish;
       res.setEncoding('utf8');
-      res.on('data', (chunk) => body += chunk);
-      res.on('end', () => {
-        resolve({
-          ok: res.statusCode >= 200 && res.statusCode < 300,
-          status: res.statusCode,
-          ms: Date.now() - started,
-          headers: res.headers || {},
-          body,
-          error: res.statusCode >= 200 && res.statusCode < 300 ? '' : body.slice(0, 240)
-        });
-      });
+      res.on('data', (chunk) => { if (!settled) body += chunk; });
+      res.on('aborted', () => finish('response aborted before the body completed'));
+      res.on('error', (error) => finish(error.message || 'response error'));
+      res.on('end', () => finish(res.complete === false ? 'response ended before the body completed' : ''));
+      res.on('close', () => { if (!settled && !res.complete) finish('response closed before the body completed'); });
     });
     req.on('error', (error) => {
+      if (failReceivedResponse) return failReceivedResponse(error.message);
       resolve({
         ok: false,
         status: 0,
@@ -1860,6 +1874,7 @@ function buildRows(calendarRows, profiles, options = {}) {
       basis: ''
     });
     const revenue = metricPayload('revenue', calendarRow.revenue.estimate, calendarRow.revenue.actual);
+    const actualsObservedAt = actualsObservedAtForRow({ eps, revenue }, null, options.observedAt);
 
     return {
       symbol: calendarRow.symbol,
@@ -1874,6 +1889,7 @@ function buildRows(calendarRows, profiles, options = {}) {
       fiscalQuarterEnding: '',
       fiscalQuarter: calendarRow.fiscalQuarter,
       fiscalYear: calendarRow.fiscalYear,
+      ...(actualsObservedAt ? { actualsObservedAt } : {}),
       eps,
       revenue,
       outcome: {
@@ -2125,6 +2141,8 @@ function buildZacksRows(days, options = {}) {
         basis: ''
       });
       const revenue = metricPayload('revenue', revenueRow.estimate, revenueRow.actual);
+      const providerObservedAt = [epsRow.actualsObservedAt, revenueRow.actualsObservedAt].find(isIsoDateTime) || observedAt;
+      const actualsObservedAt = actualsObservedAtForRow({ eps, revenue }, null, providerObservedAt);
       const sourceRow = {
         reportTiming: epsRow.reportTiming,
         eps: { estimate: epsRow.estimate, actual: epsRow.actual },
@@ -2140,7 +2158,7 @@ function buildZacksRows(days, options = {}) {
         marketCapDisplay: marketCapDisplay(epsRow.marketCap),
         reportDate: epsRow.reportDate,
         reportTiming: epsRow.reportTiming,
-        ...((Number.isFinite(eps.actual) || Number.isFinite(revenue.actual)) && observedAt ? { actualsObservedAt: observedAt } : {}),
+        ...(actualsObservedAt ? { actualsObservedAt } : {}),
         fiscalQuarterEnding: '',
         fiscalQuarter: null,
         fiscalYear: null,
@@ -2262,7 +2280,7 @@ function recoveryCalendarAuditKey(task) {
   return ALPHA_VANTAGE_CALENDAR_AUDIT;
 }
 
-function buildEarningsApiRows(tasks, companyFetches) {
+function buildEarningsApiRows(tasks, companyFetches, options = {}) {
   const fetchesBySymbol = new Map(companyFetches.map((item) => [item.symbol, item]));
   return tasks.map((task) => {
     const fetch = fetchesBySymbol.get(task.symbol);
@@ -2274,6 +2292,8 @@ function buildEarningsApiRows(tasks, companyFetches) {
       basis: ''
     });
     const revenue = metricPayload('revenue', companyRow.revenue.estimate, companyRow.revenue.actual);
+    const providerObservedAt = isIsoDateTime(companyRow.actualsObservedAt) ? companyRow.actualsObservedAt : options.observedAt;
+    const actualsObservedAt = actualsObservedAtForRow({ eps, revenue }, null, providerObservedAt);
     const sourceRow = {
       reportTiming: companyRow.reportTiming,
       eps: companyRow.eps,
@@ -2290,6 +2310,7 @@ function buildEarningsApiRows(tasks, companyFetches) {
       marketCapDisplay: marketCapDisplay(profile?.marketCap ?? task.marketCap),
       reportDate: task.reportDate,
       reportTiming: companyRow.reportTiming,
+      ...(actualsObservedAt ? { actualsObservedAt } : {}),
       fiscalQuarterEnding: task.fiscalQuarterEnding || '',
       fiscalQuarter: null,
       fiscalYear: null,
@@ -2586,6 +2607,7 @@ async function runBuild(argv = process.argv.slice(2)) {
   const earningsApiCompanyFetches = await fetchEarningsApiCompanies(secondaryRecoveryCandidatesBase, args, earningsApiToken, earningsApiUsage);
   const secondaryRecoveryCandidates = attachEarningsApiCompanyAuditToSecondaryRecoveryCandidates(secondaryRecoveryCandidatesBase, earningsApiCompanyFetches);
   const finnhubRows = buildRows(calendarResolution.finnhubRows, finnhubProfiles, {
+    observedAt: generatedAt.toISOString(),
     finnhubMetrics,
     secondaryCalendarDays: calendarResolution.secondaryCalendarDays,
     usListings: finnhubUsSymbols.listings
@@ -2595,7 +2617,9 @@ async function runBuild(argv = process.argv.slice(2)) {
     secondaryCalendarDays,
     { from: args.from, to: args.to }
   );
-  const earningsApiRows = buildEarningsApiRows(secondaryRecoveryCandidates, earningsApiCompanyFetches);
+  const earningsApiRows = buildEarningsApiRows(secondaryRecoveryCandidates, earningsApiCompanyFetches, {
+    observedAt: generatedAt.toISOString()
+  });
   const earningsApiScheduleVerification = verifyEarningsApiRecoveryRows(
     earningsApiRows,
     { from: args.from, to: args.to }

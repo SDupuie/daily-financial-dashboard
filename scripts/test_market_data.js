@@ -645,8 +645,7 @@ function testChartStagingFallbackAndIsolation() {
   assert.equal(errors.some((error) => /SPX/.test(error)), false, errors.join('\n'));
 
   const fallback = buildChartDataFallback(payload, new Date('2026-07-10T22:00:00.000Z'));
-  assert.equal(fallback.availability.status, 'carried_forward');
-  assert.equal(fallback.series.every((item) => item.availability?.status === 'carried_forward'), true);
+  assert.equal(fallback.availability.status, 'unavailable', 'A partial canonical prior cannot satisfy the configured complete chart roster.');
   assert.deepEqual(buildUnavailableChartData(new Date('2026-07-10T22:00:00.000Z')).series, []);
 }
 
@@ -673,7 +672,7 @@ async function testCurrentMarketFailuresStayIsolated() {
     '--output', chartOutput,
     '--as-of', '2026-07-10T21:00:00.000Z',
     '--days', '1826',
-    '--delay-ms', '0'
+    '--delay-ms', '0', '--ticker', 'SPX', '--ticker', 'VCR'
   ], {
     now: new Date('2026-07-10T21:05:00.000Z'),
     fetchSeries: async (row) => row.ticker === 'VCR'
@@ -732,6 +731,27 @@ async function testCurrentMarketFailuresStayIsolated() {
   assert.equal(cryptoPayload.stats.find((stat) => stat.sym === 'ALTSEASON').price, '76');
   assert.equal(cryptoPayload.stats.find((stat) => stat.sym === 'TOTAL').price, '$1.10T');
   assert.deepEqual(cryptoPayload.availability.failures.map((failure) => failure.provider), ['fearGreed']);
+}
+
+async function testYahooRetriesHonorExplicitTransientFailures() {
+  for (const [error, expectedCalls] of [
+    [Object.assign(new Error('HTTP 200: Response aborted'), { statusCode: 200, transient: true }), 2],
+    [Object.assign(new Error('HTTP 404: socket hang up'), { statusCode: 404, transient: false }), 1],
+    [new Error('socket hang up'), 2]
+  ]) {
+    let calls = 0;
+    await assert.rejects(chartData.fetchYahooJsonWithRetry('https://example.invalid/chart', {
+      yahooRateLimitRetries: 1,
+      yahooRateLimitDelayMs: 0
+    }, {}, {
+      fetchJson: async () => {
+        calls += 1;
+        throw error;
+      },
+      sleep: async () => {}
+    }));
+    assert.equal(calls, expectedCalls, error.message);
+  }
 }
 
 async function testCryptoProviderTransitions() {
@@ -813,6 +833,123 @@ async function testCryptoProviderTransitions() {
   const repeatedFailure = await fetch('totalMarketCap');
   assert.equal(repeatedFailure.stats.find((row) => row.sym === 'TOTAL').availability.status, 'unavailable');
   assert.equal(repeatedFailure.dominance.availability.status, 'unavailable');
+
+  // Synthetic compatibility cases: these are fallback states, not production incidents.
+  const checkedAt = '2026-07-10T21:05:00.000Z';
+  const canonicalAt = '2026-07-10T20:00:00.000Z';
+  const editionAt = '2026-07-08T18:00:00.000Z';
+  const legacyAt = '2026-07-07T17:00:00.000Z';
+  const rowAt = '2026-07-09T19:00:00.000Z';
+  const providerKeys = ['fearGreed', 'altcoinSeason', 'totalMarketCap'];
+  const symbols = priorStats.map((row) => row.sym);
+  const carriedAvailability = { status: 'carried_forward', reason: 'source_refresh_failed', checkedAt: canonicalAt, lastValidatedAt: rowAt };
+  const cases = [
+    { label: 'fresh prior', eligible: symbols },
+    { label: 'carried prior with distinct row age', eligible: symbols, rowTime: rowAt,
+      stats: priorStats.map((row) => ({ ...row, availability: carriedAvailability })), dominance: { ...priorDominance, availability: carriedAvailability } },
+    { label: 'unavailable prior', eligible: [],
+      stats: priorStats.map((row) => ({ ...row, availability: { ...carriedAvailability, status: 'unavailable' } })), dominance: { ...priorDominance, availability: { ...carriedAvailability, status: 'unavailable' } } },
+    { label: 'absent prior', eligible: [], stats: undefined, dominance: undefined },
+    { label: 'null prior', eligible: [], stats: null, dominance: null },
+    { label: 'wrong primitive', eligible: [], stats: 'bad', dominance: 'bad' },
+    { label: 'wrong container', eligible: [], stats: {}, dominance: [] },
+    { label: 'malformed member', eligible: [], stats: [null, false, [], { sym: 'F&G', price: 'bad' }], dominance: { btc: 'bad' } },
+    { label: 'out of range', eligible: [], stats: priorStats.map((row) => ({ ...row, price: row.sym === 'TOTAL' ? '-1T' : '101' })), dominance: { btc: '101%', eth: '0%', others: '-1%' } },
+    { label: 'bad TOTAL with valid dominance', eligible: ['F&G', 'ALTSEASON'], stats: priorStats.map((row) => row.sym === 'TOTAL' ? { ...row, price: 'bad' } : row) },
+    { label: 'valid TOTAL with bad dominance', eligible: ['F&G', 'ALTSEASON'], dominance: { btc: 'bad' } },
+    { label: 'both TOTAL inputs invalid', eligible: ['F&G', 'ALTSEASON'], stats: priorStats.map((row) => row.sym === 'TOTAL' ? { ...row, price: 'bad' } : row), dominance: { btc: 'bad' } },
+    { label: 'blank row time is omitted', eligible: symbols, rowTime: '',
+      stats: priorStats.map((row) => ({ ...row, availability: { ...carriedAvailability, lastValidatedAt: ' ' } })) },
+    { label: 'blank canonical time is omitted', eligible: symbols, statsFetchedAt: ' ', partialTime: '', wholeTime: '' },
+    { label: 'caller-specific timestamp fallback', eligible: symbols, statsFetchedAt: '', partialTime: editionAt, wholeTime: legacyAt },
+    { label: 'only one eligible card', eligible: ['ALTSEASON'], stats: [priorStats[1]], dominance: null }
+  ];
+  const fresh = priorStats.map((stat, index) => ({
+    source: `Fresh ${providerKeys[index]}`,
+    stat: { ...stat, price: stat.sym === 'TOTAL' ? '2.00T' : '60' },
+    ...(stat.sym === 'TOTAL' ? { dominance: { btc: '54.00%', eth: '11.00%', others: '35.00%' } } : {})
+  }));
+  const expectedAvailability = (status, time, message) => ({
+    status, reason: 'source_refresh_failed', checkedAt,
+    ...(time ? { lastValidatedAt: time } : {}),
+    ...(message ? { message } : {})
+  });
+  const expectedFailedStat = (entry, index, canonicalTime, message) => entry.eligible.includes(symbols[index])
+    ? { ...priorStats[index], availability: expectedAvailability('carried_forward', entry.rowTime ?? canonicalTime) }
+    : { sym: symbols[index], name: priorStats[index].name, sub: 'Unavailable', price: 'Unavailable', delta: 'Unavailable', chg: '', dir: 'flat', availability: expectedAvailability('unavailable', '', message) };
+  const expectedFailedDominance = (entry, canonicalTime, message) => entry.eligible.includes('TOTAL')
+    ? { ...priorDominance, availability: expectedAvailability('carried_forward', canonicalTime) }
+    : { availability: expectedAvailability('unavailable', '', message) };
+
+  for (const entry of cases) {
+    const canonical = { statsFetchedAt: canonicalAt, stats: priorStats, dominance: priorDominance };
+    for (const key of ['statsFetchedAt', 'stats', 'dominance']) {
+      if (Object.hasOwn(entry, key)) canonical[key] = entry[key];
+    }
+    fs.writeFileSync(input, `<script type="application/json" id="dashboard-data">${JSON.stringify({ editionId: editionAt, crypto: canonical })}</script>`);
+    for (const [failedIndices, malformed] of [[[], false], [[0, 1, 2], false], [[0], false], [[2], false], [[2], true]]) {
+      const message = malformed ? 'totalMarketCap returned malformed Crypto stat data.' : 'fixture provider failure';
+      const partial = await cryptoStats.fetchCryptoStats({ input }, {
+        now: new Date(checkedAt),
+        collectProvider: async (task) => {
+          const index = providerKeys.indexOf(task.key);
+          if (failedIndices.includes(index)) {
+            if (malformed) return { stat: null };
+            throw new Error(message);
+          }
+          return structuredClone(fresh[index]);
+        }
+      });
+      const canonicalTime = entry.partialTime ?? canonicalAt;
+      const stats = symbols.map((_, index) => failedIndices.includes(index)
+        ? expectedFailedStat(entry, index, canonicalTime, message) : fresh[index].stat);
+      const details = Object.fromEntries(providerKeys.map((key, index) => [key, failedIndices.includes(index)
+        ? { source: 'Unavailable', stat: stats[index] } : fresh[index]]));
+      assert.deepEqual(partial, {
+        fetchedAt: checkedAt, stats,
+        dominance: failedIndices.includes(2) ? expectedFailedDominance(entry, canonicalTime, message) : fresh[2].dominance,
+        ...details,
+        ...(failedIndices.length ? { availability: { ...expectedAvailability('partial'), failures: failedIndices.map((index) => ({ provider: providerKeys[index], message })) } } : {})
+      }, `${entry.label}: complete partial envelope, failed providers ${failedIndices}, malformed ${malformed}`);
+      assert.deepEqual(cryptoStats.validateCryptoStatsPayload(partial), [], entry.label);
+    }
+    const canonicalTime = entry.wholeTime ?? canonicalAt;
+    const whole = cryptoStats.buildCryptoStatsFallback(canonical, new Date(checkedAt), 'source_refresh_failed', legacyAt);
+    assert.deepEqual(whole, {
+      fetchedAt: checkedAt,
+      stats: entry.eligible.length ? symbols.map((_, index) => expectedFailedStat(entry, index, canonicalTime, 'source_refresh_failed')) : [],
+      dominance: expectedFailedDominance(entry, canonicalTime),
+      availability: expectedAvailability(entry.eligible.length ? 'carried_forward' : 'unavailable')
+    }, `${entry.label}: complete whole-section envelope`);
+    assert.deepEqual(cryptoStats.validateCryptoStatsPayload(whole), [], entry.label);
+  }
+
+  const nestedPrior = {
+    statsFetchedAt: canonicalAt,
+    stats: priorStats.map((row) => ({ ...row, audit: { note: 'prior stat' }, availability: carriedAvailability })),
+    dominance: { ...priorDominance, audit: { note: 'prior dominance' }, availability: carriedAvailability }
+  };
+  const unchangedPrior = structuredClone(nestedPrior);
+  const firstCarry = cryptoStats.buildCryptoStatsFallback(nestedPrior, new Date(checkedAt));
+  const secondAt = '2026-07-11T21:05:00.000Z';
+  const secondCarry = cryptoStats.buildCryptoStatsFallback({ ...nestedPrior, stats: firstCarry.stats, dominance: firstCarry.dominance }, new Date(secondAt));
+  assert.deepEqual(secondCarry, {
+    ...firstCarry,
+    fetchedAt: secondAt,
+    stats: firstCarry.stats.map((row) => ({ ...row, availability: { ...row.availability, checkedAt: secondAt } })),
+    dominance: { ...firstCarry.dominance, availability: { ...firstCarry.dominance.availability, checkedAt: secondAt } },
+    availability: { ...firstCarry.availability, checkedAt: secondAt }
+  }, 'Repeated failures retain distinct row and canonical validation times.');
+  assert.deepEqual(nestedPrior, unchangedPrior);
+  assert.notEqual(firstCarry.stats[0], nestedPrior.stats[0]);
+  assert.equal(firstCarry.stats[0].audit, nestedPrior.stats[0].audit, 'Stat carry keeps the existing shallow-copy behavior.');
+  assert.notEqual(firstCarry.dominance.audit, nestedPrior.dominance.audit, 'Dominance carry keeps the existing deep-copy behavior.');
+  fs.writeFileSync(input, `<script type="application/json" id="dashboard-data">${JSON.stringify({ editionId: editionAt, crypto: { ...nestedPrior, stats: firstCarry.stats, dominance: firstCarry.dominance } })}</script>`);
+  const repeatedPartial = await cryptoStats.fetchCryptoStats({ input }, {
+    now: new Date(secondAt), collectProvider: async () => { throw new Error('fixture repeated failure'); }
+  });
+  assert.deepEqual(repeatedPartial.stats, secondCarry.stats);
+  assert.deepEqual(repeatedPartial.dominance, secondCarry.dominance);
 }
 
 function testCompactChartBarsStayTupleEncoded() {
@@ -925,7 +1062,8 @@ async function testRealizedPriceSourceAndFallbackIsolation() {
     const malformedHistory = realizedPriceFixture('btc', { values });
     assert.ok(chartData.validateRealizedPriceOverlay(malformedHistory, 'BTC').length);
     const failed = buildChartDataFallback({ series: [chartSeries({ ticker: 'BTC', realizedPrice: malformedHistory })] }, now);
-    assert.equal(failed.series[0].realizedPrice.freshness, 'unavailable');
+    assert.equal(failed.availability.status, 'unavailable', 'A narrow supplemental fixture cannot satisfy full-roster canonical fallback.');
+    assert.deepEqual(failed.series, []);
   }
   assert.deepEqual(chartData.validateChartSeriesContract(chartSeries()).errors, [], 'Legacy absence remains valid.');
 }
@@ -940,7 +1078,7 @@ async function testRealizedPriceRevisionAndCoreFallback() {
     schemaVersion: 1, generatedAt: '2026-07-10T21:00:00.000Z', range: { days: 1826, startDate: '2021-07-10', endDate: '2026-07-10' }, series: priorSeries
   }));
   const now = new Date('2026-07-10T21:05:00Z');
-  await chartData.runChart(['--input', input, '--output', output, '--as-of', now.toISOString(), '--days', '1826', '--delay-ms', '0'], {
+  await chartData.runChart(['--input', input, '--output', output, '--as-of', now.toISOString(), '--days', '1826', '--delay-ms', '0', '--ticker', 'BTC', '--ticker', 'ETH'], {
     now,
     fetchSeries: async () => { throw new Error('core price failure'); },
     fetchJson: async () => ({ data: [
@@ -959,9 +1097,9 @@ async function testRealizedPriceRevisionAndCoreFallback() {
   assert.deepEqual(btc.quote, priorSeries[0].quote, 'Supplemental updates preserve source quote observation.');
   assert.deepEqual(btc.bars, priorSeries[0].bars);
   const wholeFallback = buildChartDataFallback(staged, new Date('2026-07-11T12:00:00Z'));
-  assert.equal(wholeFallback.series[0].realizedPrice.freshness, 'stale');
+  assert.equal(wholeFallback.availability.status, 'unavailable', 'A focused two-asset input cannot become a partial full-roster fallback.');
   const snapshots = [];
-  await chartData.runChart(['--input', input, '--output', output, '--as-of', now.toISOString(), '--days', '1826', '--delay-ms', '0'], {
+  await chartData.runChart(['--input', input, '--output', output, '--as-of', now.toISOString(), '--days', '1826', '--delay-ms', '0', '--ticker', 'BTC', '--ticker', 'ETH'], {
     now,
     fetchSeries: async (row) => crypto(row.ticker, { values: 'bad fresh supplement' }),
     fetchJson: async () => { throw new Error('supplement failed'); },
@@ -1014,18 +1152,27 @@ function testLocalRefreshReadsOnlyEligibleRows() {
     { group: 'Rates & Credit', name: 'Treasury Curve', ticker: 'CURVE', sourceSymbol: 'TREASURY:CURVE' },
     { group: 'Crypto', name: 'Bitcoin', ticker: 'BTC', sourceSymbol: 'BTC-USD' }
   ]));
-  assert.deepEqual(localRefreshChartRows(input).map((row) => row.ticker), ['SPX', 'BTC']);
+  const expectedLocalRows = chartData.configuredChartRows().filter(shouldRefreshChartRow);
+  assert.equal(expectedLocalRows.length, 43);
+  assert.deepEqual(localRefreshChartRows(input).map((row) => row.ticker), expectedLocalRows.map((row) => row.ticker));
 
   fs.writeFileSync(input, fs.readFileSync(input, 'utf8')
     .replace('<script type="application/json" id="dashboard-data">', '<script data-fixture="yes" id="dashboard-data" type="application/json">')
     .replace('<script type="application/json" id="chart-data">', '<script id="chart-data" data-fixture="yes" type="application/json">'));
-  assert.deepEqual(chartData.readChartableRows(input).map((row) => row.ticker), ['SPX', 'MOVE', 'CURVE', 'BTC']);
-  assert.deepEqual(localRefreshChartRows(input).map((row) => row.ticker), ['SPX', 'BTC']);
+  assert.deepEqual(chartData.readChartableRows(input), chartData.configuredChartRows());
+  assert.deepEqual(localRefreshChartRows(input).map((row) => row.ticker), expectedLocalRows.map((row) => row.ticker));
 
   const equivalentHtml = fs.readFileSync(input, 'utf8');
   fs.writeFileSync(input, `<div id="dashboard-data">shadow</div>\n${equivalentHtml}`);
   assert.throws(() => chartData.readChartableRows(input), /exactly one active #dashboard-data element; found 2/);
   assert.throws(() => localRefreshChartRows(input), /exactly one active #dashboard-data element; found 2/);
+
+  for (const malformed of ['null', '[]', '5', '{"tape":null}', '{"tape":[]}', '{"tape":{}}', '{"tape":{"rows":null}}']) {
+    fs.writeFileSync(input, `<script type="application/json" id="dashboard-data">${malformed}</script>`);
+    assert.throws(() => chartData.readChartableRows(input), /must be/);
+  }
+  fs.writeFileSync(input, '<script type="application/json" id="dashboard-data">{"tape":{"rows":[]}}</script>');
+  assert.equal(chartData.readChartableRows(input).length, 45, 'An empty actual Tape observation list still uses durable configured identities.');
 
   fs.writeFileSync(input, `<div id="chart-data">shadow</div>\n${equivalentHtml}`);
   assert.equal(latestEmbeddedChartDate(input), '', 'A shadowed embedded chart block must fail open without setting a refresh date.');
@@ -1061,6 +1208,7 @@ async function testBuildMarketRefreshNormalizesAndIsolatesFailures() {
       if (row.ticker === 'VCR') throw new Error('fixture chart failure');
       return chartSeries({
         ticker: row.ticker,
+        name: row.name,
         sourceSymbol: row.sourceSymbol,
         bars: [
           { time: '2026-07-09', open: 100.11119, high: 101.22229, low: 99.33339, close: 100.44449, volume: 1000.4 },
@@ -1079,7 +1227,8 @@ async function testBuildMarketRefreshNormalizesAndIsolatesFailures() {
       sourceTimeoutMs: 1000
     });
 
-    assert.deepEqual(payload.series.map((series) => series.ticker), ['SPX']);
+    assert.deepEqual(payload.series.map((series) => series.ticker),
+      chartData.configuredChartRows().filter(shouldRefreshChartRow).filter((row) => row.ticker !== 'VCR').map((row) => row.ticker));
     assert.equal(payload.series[0].bars[0].open, 100.1112);
     assert.equal(payload.series[0].bars[1].volume, 1101);
     assert.equal(payload.sections.chart.ok, true);
@@ -1144,6 +1293,7 @@ async function main() {
     await testCommodityCandidateValidationAndFallback();
     testChartStagingFallbackAndIsolation();
     await testCurrentMarketFailuresStayIsolated();
+    await testYahooRetriesHonorExplicitTransientFailures();
     await testCryptoProviderTransitions();
     testCompactChartBarsStayTupleEncoded();
     await testRealizedPriceSourceAndFallbackIsolation();

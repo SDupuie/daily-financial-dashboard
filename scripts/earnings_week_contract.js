@@ -509,10 +509,12 @@ function buildEarningsPreparationFallback(canonicalWeek, targetRange, options = 
   const reason = options.reason || 'earnings_preparation_failed';
   const canonical = { ...canonicalWeek };
   delete canonical.policy;
+  const { validateEarningsWeekPayload } = require('./earnings_week_validation');
   const sameRange = canonicalWeek?.range?.from === targetRange?.from
     && canonicalWeek?.range?.to === targetRange?.to
     && canonicalWeek?.availability?.status !== 'unavailable'
-    && Array.isArray(canonicalWeek?.rows);
+    && Array.isArray(canonicalWeek?.rows)
+    && validateEarningsWeekPayload(canonicalWeek, { mode: 'published' }).length === 0;
   if (sameRange) {
     // Eligible same-range fallback preserves the visible slate and advances lifecycle.
     const rows = canonicalWeek.rows.map((row) => {
@@ -521,9 +523,7 @@ function buildEarningsPreparationFallback(canonicalWeek, targetRange, options = 
       return next;
     });
     const secondaryRecoveryCandidates = canonicalWeek.secondaryRecoveryCandidates || [];
-    return {
-      mode: 'carried_forward',
-      week: {
+    const week = {
         ...canonical,
         generatedAt: checkedAt,
         availability: {
@@ -536,8 +536,10 @@ function buildEarningsPreparationFallback(canonicalWeek, targetRange, options = 
           ...(canonicalWeek.summary || {}),
           counts: computeEarningsWeekCounts(rows, secondaryRecoveryCandidates)
         }
-      }
     };
+    if (validateEarningsWeekPayload(week, { mode: 'published' }).length === 0) {
+      return { mode: 'carried_forward', week };
+    }
   }
   return {
     mode: 'unavailable',
@@ -560,6 +562,13 @@ function buildEarningsPreparationFallback(canonicalWeek, targetRange, options = 
       }
     }
   };
+}
+
+function actualsObservedAtForRow(metrics, priorRow, observedAt) {
+  const hasActuals = earningsHasActual(metrics);
+  if (!hasActuals) return undefined;
+  if (earningsHasActual(priorRow) && isIsoDateTime(priorRow.actualsObservedAt)) return priorRow.actualsObservedAt;
+  return isIsoDateTime(observedAt) ? observedAt : undefined;
 }
 
 function resolveEmptyEarningsWeek(sourceWeek, publishedWeek, priorWeek, { checkedAt, narrativeEvidence } = {}) {
@@ -1025,6 +1034,7 @@ module.exports = {
   attachReactions,
   buildEarningsNarrativeSidecar,
   buildEarningsPreparationFallback,
+  clearEarningsNarrative,
   combinedOutcome,
   computeEarningsSourceStatus,
   computeEarningsWeekCounts,
@@ -1038,6 +1048,7 @@ module.exports = {
   earningsReactionBasis,
   earningsReactionBasisForRow,
   earningsHasActual,
+  actualsObservedAtForRow,
   earningsScheduleReviewRows,
   earningsNarrativeDispositions,
   earningsNarrativeFingerprint,

@@ -8,6 +8,7 @@ const net = require('net');
 const path = require('path');
 const zlib = require('zlib');
 const {
+  chicagoDateParts,
   isIsoDate,
   isIsoDateTime,
   sameDateTimeParts,
@@ -20,8 +21,7 @@ const {
   candidateInFuturesPublicationWindow,
   canonicalStoryUrl,
   futuresStoryPublicationWindow,
-  normalizeStoryTitle,
-  reutersArticlePublishedOn
+  normalizeStoryTitle
 } = require('./news_contract');
 const {
   APPROVED_NEWS_SOURCES,
@@ -40,26 +40,20 @@ const DEFAULT_OUTPUT = path.join(ROOT, 'generated', 'news_candidates.json');
 const STOCKFIT_URL = 'https://api.stockfit.io/v1/api/lookup/news/market';
 const MARKETAUX_URL = 'https://api.marketaux.com/v1/news/all';
 const YAHOO_REUTERS_LISTING_URL = 'https://finance.yahoo.com/topic/stock-market-news/';
-const REUTERS_NEWS_SITEMAP_INDEX_URL = 'https://www.reuters.com/arc/outboundfeeds/news-sitemap-index/?outputType=xml';
-const REUTERS_NEWS_SITEMAP_URL = 'https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml';
 const ARTICLE_BYTE_LIMIT = 1_000_000;
 const ARTICLE_EXCERPT_LIMIT = 1000;
 const ARTICLE_CONCURRENCY = 8;
-const REUTERS_SITEMAP_CONCURRENCY = 8;
-const REUTERS_SITEMAP_MAX_SLICES = 100;
-const REUTERS_SITEMAP_BODY_LIMIT = 2_000_000;
 const YAHOO_REUTERS_LISTING_BODY_LIMIT = 3_000_000;
 const NEWS_HTTP_MAX_HEADER_SIZE = 65536;
 const NEWS_HTTP_MAX_REDIRECTS = 5;
 const NEWS_HTTP_MAX_COMPRESSED_BODY_BYTES = 8_000_000;
 const NEWS_HTTP_MAX_DECODED_BODY_BYTES = 8_000_000;
-const IMPERSONATED_NEWS_DOMAINS = ['apnews.com', 'axios.com', 'investing.com', 'crowdfundinsider.com'];
+const IMPERSONATED_NEWS_DOMAINS = ['apnews.com', 'axios.com', 'investing.com'];
 const PROVENANCE_PRIORITY = Object.freeze({ 'yahoo-reuters': 5, 'ap-public': 4, rss: 3, marketaux: 1, stockfit: 1 });
 const MARKETAUX_TICKERS = new Set(MARKETAUX_TICKER_NEWS_PATHS.map((pathEntry) => pathEntry.ticker));
 // Five free-tier pages provide up to 15 candidates per ticker while bounding
 // all three configured ticker paths to 15 Marketaux requests per update.
 const MARKETAUX_MAX_PAGES = 5;
-const REUTERS_UNSUPPORTED_PATHS = new Set(['ar', 'de', 'default', 'es', 'fr', 'it', 'ja', 'pt', 'ru', 'zh']);
 const STRICT_CRYPTO_TITLE_PATTERN = /\b(?:bitcoin|crypto(?:currenc(?:y|ies))?|ethereum|ether|stablecoins?|blockchain|digital[- ]assets?)\b/i;
 const FIXED_ZONE_OFFSETS = Object.freeze({
   UT: 0,
@@ -143,22 +137,6 @@ function loadEnv(file = path.join(ROOT, '.env')) {
     }
     if (process.env[match[1]] === undefined) process.env[match[1]] = value;
   }
-}
-
-function chicagoIsoDate(date) {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit'
-  }).formatToParts(date);
-  const value = (type) => parts.find((part) => part.type === type)?.value || '';
-  return `${value('year')}-${value('month')}-${value('day')}`;
-}
-
-function chicagoMidnight(isoDate) {
-  const [year, month, day] = isoDate.split('-').map(Number);
-  const guess = Date.UTC(year, month - 1, day);
-  const observed = zonedDateParts(new Date(guess), 'America/Chicago');
-  const observedAsUtc = Date.UTC(observed.year, observed.month - 1, observed.day, observed.hour, observed.minute, observed.second);
-  return new Date(guess - (observedAsUtc - guess));
 }
 
 function newsHttpError(error) {
@@ -422,7 +400,9 @@ async function fetchMarketaux(acquisitionPath, { eligibleDates, timeoutMs, env =
   if (!ticker) throw new Error('Marketaux requests are limited to configured single-ticker paths.');
   const earliestEligibleDate = [...eligibleDates].sort()[0];
   if (!earliestEligibleDate) throw new Error('Marketaux requires at least one eligible News date.');
-  const publishedAfter = chicagoMidnight(earliestEligibleDate).toISOString().slice(0, 19);
+  const [year, month, day] = earliestEligibleDate.split('-').map(Number);
+  const publishedAfter = zonedTimeToUtc({ year, month, day, hour: 0, minute: 0 }, 'America/Chicago')
+    .toISOString().slice(0, 19);
   const requestLimit = acquisitionPath.limit || 3;
   const requestPage = async (page) => {
     const url = new URL(MARKETAUX_URL);
@@ -769,140 +749,6 @@ function parseYahooReutersListings(html) {
   return { items: [...items.values()] };
 }
 
-function reutersSitemapPageUrl(value) {
-  try {
-    const sourceUrl = new URL(decodeHtml(value));
-    if (sourceUrl.protocol !== 'https:'
-      || sourceUrl.hostname !== 'www.reuters.com'
-      || sourceUrl.pathname !== '/arc/outboundfeeds/news-sitemap/'
-      || sourceUrl.searchParams.get('outputType') !== 'xml') return '';
-    const rawOffset = sourceUrl.searchParams.get('from');
-    const offset = rawOffset === null ? 0 : Number(rawOffset);
-    if (!Number.isInteger(offset)
-      || offset < 0
-      || offset > (REUTERS_SITEMAP_MAX_SLICES - 1) * 100
-      || offset % 100 !== 0) return '';
-    const target = new URL(REUTERS_NEWS_SITEMAP_URL);
-    target.searchParams.set('size', '100');
-    if (offset) target.searchParams.set('from', String(offset));
-    return target.toString();
-  } catch (_error) {
-    return '';
-  }
-}
-
-function parseReutersNewsSitemapIndex(xml) {
-  if (typeof xml !== 'string'
-    || !/^\s*(?:<\?xml\b[^?]*\?>\s*)?<sitemapindex\b[\s\S]*<\/sitemapindex>\s*$/i.test(xml)) {
-    throw new Error('Reuters News sitemap index is not a sitemapindex document.');
-  }
-  const openingCount = [...xml.matchAll(/<sitemap\b[^>]*>/gi)].length;
-  const closingCount = [...xml.matchAll(/<\/sitemap\s*>/gi)].length;
-  const blocks = [...xml.matchAll(/<sitemap\b[^>]*>([\s\S]*?)<\/sitemap\s*>/gi)].map((match) => match[1]);
-  if (!blocks.length || blocks.length !== openingCount || blocks.length !== closingCount) {
-    throw new Error('Reuters News sitemapindex contains malformed sitemap entries.');
-  }
-  if (blocks.length > REUTERS_SITEMAP_MAX_SLICES) {
-    throw new Error(`Reuters News sitemap index exceeds ${REUTERS_SITEMAP_MAX_SLICES} slices.`);
-  }
-  const urls = blocks.map((block) => reutersSitemapPageUrl(xmlValue(block, 'loc')));
-  if (!urls.length || urls.some((url) => !url)) {
-    throw new Error('Reuters News sitemap index contains an invalid page URL.');
-  }
-  const uniqueUrls = [...new Set(urls)];
-  const offsets = uniqueUrls.map((url) => Number(new URL(url).searchParams.get('from') || 0)).sort((left, right) => left - right);
-  if (uniqueUrls.length !== urls.length
-    || offsets.some((offset, index) => offset !== index * 100)) {
-    throw new Error('Reuters News sitemap index contains duplicate or non-contiguous page offsets.');
-  }
-  return [...uniqueUrls].sort((left, right) => Number(new URL(left).searchParams.get('from') || 0)
-    - Number(new URL(right).searchParams.get('from') || 0));
-}
-
-function englishReutersArticleUrl(value) {
-  const url = canonicalStoryUrl(value);
-  if (!url || sourceForUrl(url)?.id !== 'reuters' || !articlePathUrl(url)) return '';
-  const firstPath = new URL(url).pathname.split('/').filter(Boolean)[0]?.toLowerCase() || '';
-  return REUTERS_UNSUPPORTED_PATHS.has(firstPath) ? '' : url;
-}
-
-function parseReutersNewsSitemap(xml) {
-  if (typeof xml !== 'string'
-    || !/^\s*(?:<\?xml\b[^?]*\?>\s*)?<urlset\b[\s\S]*<\/urlset>\s*$/i.test(xml)) {
-    throw new Error('Reuters News sitemap page is not a urlset document.');
-  }
-  const openingCount = [...xml.matchAll(/<url\b[^>]*>/gi)].length;
-  const closingCount = [...xml.matchAll(/<\/url\s*>/gi)].length;
-  const blocks = [...xml.matchAll(/<url\b[^>]*>([\s\S]*?)<\/url\s*>/gi)].map((match) => match[1]);
-  if (!blocks.length || blocks.length !== openingCount || blocks.length !== closingCount) {
-    throw new Error('Reuters News sitemap urlset contains malformed or no URL entries.');
-  }
-  const entries = blocks.map((block) => {
-    const url = englishReutersArticleUrl(xmlValue(block, 'loc'));
-    const title = xmlValue(block, 'news:title');
-    const publicationName = xmlValue(block, 'news:name');
-    const language = xmlValue(block, 'news:language');
-    const publishedOn = reutersArticlePublishedOn(url);
-    return {
-      title,
-      url,
-      publishedOn,
-      language,
-      publicationName
-    };
-  }).filter((entry) => entry?.url
-    && entry.title
-    && entry.publicationName === 'Reuters'
-    && entry.language === 'en'
-    && isIsoDate(entry.publishedOn));
-  if (!entries.length) {
-    throw new Error('Reuters News sitemap urlset contains no valid English article entries.');
-  }
-  return entries;
-}
-
-async function fetchReutersSitemapLookup({ timeoutMs, fetchPage = fetchResponse } = {}) {
-  const headers = {
-    Accept: 'application/xml,text/xml;q=0.9,*/*;q=0.5',
-    'User-Agent': 'Mozilla/5.0 (compatible; DailyFinancialDashboard/1.0; personal news acquisition)'
-  };
-  const indexResponse = await fetchPage(REUTERS_NEWS_SITEMAP_INDEX_URL, {
-    timeoutMs,
-    headers,
-    maxBodyBytes: REUTERS_SITEMAP_BODY_LIMIT,
-    maxDecodedBytes: REUTERS_SITEMAP_BODY_LIMIT,
-    allowRedirect: (nextUrl) => nextUrl.toString() === REUTERS_NEWS_SITEMAP_INDEX_URL
-  });
-  if (indexResponse.url && new URL(indexResponse.url).toString() !== REUTERS_NEWS_SITEMAP_INDEX_URL) {
-    throw new Error('Reuters News sitemap index redirected outside its fixed endpoint.');
-  }
-  const pageUrls = parseReutersNewsSitemapIndex(await indexResponse.text());
-  const pages = await mapConcurrent(pageUrls, REUTERS_SITEMAP_CONCURRENCY, async (url) => {
-    try {
-      const response = await fetchPage(url, {
-        timeoutMs,
-        headers,
-        maxBodyBytes: REUTERS_SITEMAP_BODY_LIMIT,
-        maxDecodedBytes: REUTERS_SITEMAP_BODY_LIMIT,
-        allowRedirect: (nextUrl) => nextUrl.toString() === url
-      });
-      if (response.url && new URL(response.url).toString() !== url) {
-        throw new Error('Reuters News sitemap page redirected outside its indexed endpoint.');
-      }
-      return { entries: parseReutersNewsSitemap(await response.text()), error: null };
-    } catch (error) {
-      return { entries: [], error: String(error?.message || error) };
-    }
-  });
-  const pageErrors = pages.map((page, index) => page.error ? { url: pageUrls[index], error: page.error } : null).filter(Boolean);
-  return {
-    entries: pages.flatMap((page) => page.entries),
-    pageCount: pageUrls.length,
-    failedPageCount: pageErrors.length,
-    ...(pageErrors.length ? { error: `Reuters News sitemap partial: ${pageErrors.length} of ${pageUrls.length} slices failed.` } : {})
-  };
-}
-
 async function fetchYahooReuters(acquisitionPath, { eligibleDates, timeoutMs, fetchPage = fetchResponse } = {}) {
   if (acquisitionPath?.feedUrl !== YAHOO_REUTERS_LISTING_URL) {
     throw new Error('Yahoo Reuters acquisition requires its fixed U.S. listing URL.');
@@ -924,35 +770,9 @@ async function fetchYahooReuters(acquisitionPath, { eligibleDates, timeoutMs, fe
   if (response.url && new URL(response.url).toString() !== YAHOO_REUTERS_LISTING_URL) {
     throw new Error('Yahoo Reuters page redirected outside its fixed listing endpoint.');
   }
-  const listingItems = parseYahooReutersListings(await response.text()).items
-    .filter((item) => eligibleDates.has(chicagoIsoDate(new Date(item.publishedAt))));
-  if (!listingItems.length) return { items: [] };
-  const lookup = await fetchReutersSitemapLookup({ timeoutMs, fetchPage })
-    .catch((error) => ({ entries: [], error: `Reuters sitemap lookup unavailable: ${String(error?.message || error)}` }));
-  const lookupByHeadlineAndDate = new Map();
-  for (const entry of lookup.entries) {
-    const normalizedTitle = normalizeStoryTitle(entry.title);
-    if (!normalizedTitle) continue;
-    const key = `${entry.publishedOn}\n${normalizedTitle}`;
-    if (!lookupByHeadlineAndDate.has(key)) lookupByHeadlineAndDate.set(key, new Set());
-    lookupByHeadlineAndDate.get(key).add(entry.url);
-  }
-  const items = listingItems.map((item) => {
-    const publishedDate = item.syndicatedPublishedOn;
-    const normalizedTitle = normalizeStoryTitle(item.title);
-    const matches = normalizedTitle
-      ? [...(lookupByHeadlineAndDate.get(`${publishedDate}\n${normalizedTitle}`) || [])]
-      : [];
-    const articleFetchUrl = item.url;
-    return {
-      ...item,
-      url: matches.length === 1 ? matches[0] : articleFetchUrl,
-      articleFetchUrl
-    };
-  });
   return {
-    items,
-    ...(lookup.error ? { error: lookup.error } : {})
+    items: parseYahooReutersListings(await response.text()).items
+      .filter((item) => eligibleDates.has(chicagoDateParts(new Date(item.publishedAt)).isoDate))
   };
 }
 
@@ -1026,16 +846,13 @@ function normalizeProviderCandidate(item, acquisitionPath, eligibleDates) {
   // retrieval; its normalized URL still owns identity and duplicate checks.
   const publishedUrl = source?.id === 'crypto-slate' && publisherHostname(item?.url)
     ? new URL(item.url).href.split('#', 1)[0] : '';
-  const articleFetchUrl = yahooReuters ? yahooReutersArticleUrl(item?.articleFetchUrl)
-    : publishedUrl !== url ? publishedUrl : '';
+  const articleFetchUrl = publishedUrl !== url ? publishedUrl : '';
   if (!url || excludedNewsUrl(url, source) || (!source && !tickerSearchSymbol) || !publishedAt || !title
-    || (yahooReuters && (!articleFetchUrl || item.providerSourceName !== 'Reuters'
-      || !isIsoDateTime(item.publishedAt)
-      || (url !== articleFetchUrl && (!englishReutersArticleUrl(url)
-        || reutersArticlePublishedOn(url) !== publishedAt.toISOString().slice(0, 10)))))) return null;
+    || (yahooReuters && (!yahooReutersArticleUrl(item?.url) || item.providerSourceName !== 'Reuters'
+      || !isIsoDateTime(item.publishedAt)))) return null;
   const sourceDomain = publisherHostname(url);
   if (!sourceDomain) return null;
-  const publishedOn = chicagoIsoDate(publishedAt);
+  const publishedOn = chicagoDateParts(publishedAt).isoDate;
   if (!eligibleDates.has(publishedOn)) return null;
   const pool = acquisitionPath.pool === 'cryptoCandidates'
     || highConfidenceCryptoTitle(title)
@@ -1516,15 +1333,6 @@ function candidateForHandoff(candidate) {
   return output;
 }
 
-function articlePathUrl(value) {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && url.pathname.split('/').filter(Boolean).length > 0;
-  } catch (_error) {
-    return false;
-  }
-}
-
 function articleRecord(page) {
   return {
     accessible: true,
@@ -1543,10 +1351,10 @@ async function reviewArticle(candidate, { eligibleDates, fetchArticle, articleTi
     const paywalled = reviewedUrl === candidate.url && hostedPage.finalUrl === candidate.url
       && typeof hostedPage.paywalled === 'boolean' ? hostedPage.paywalled : null;
     candidate.article = { ...articleRecord(hostedPage), paywalled };
-    // Yahoo's listing time remains syndication evidence, even when the reader
-    // link matched Reuters. Reading the copy cannot verify Reuters precision.
+    // Yahoo's listing time remains syndication evidence. Reading the hosted
+    // copy cannot verify Reuters' original publication time.
     if (hostedPage.publishedAt && candidate.provider !== 'yahoo-reuters') {
-      const publishedOn = chicagoIsoDate(hostedPage.publishedAt);
+      const publishedOn = chicagoDateParts(hostedPage.publishedAt).isoDate;
       candidate.pagePublishedAt = hostedPage.publishedAt.toISOString();
       // An already verified provider timestamp remains authoritative; page review
       // still supplies article text even if the page exposes a different date.
@@ -1754,15 +1562,12 @@ module.exports = {
   fetchYahooReuters,
   fetchMarketaux,
   fetchResponse,
-  fetchReutersSitemapLookup,
   normalizeProviderCandidate,
   parseApNewsSitemap,
   parseArgs,
   parseYahooReutersListings,
   parseNewsFeed,
   parseNewsTimestamp,
-  parseReutersNewsSitemap,
-  parseReutersNewsSitemapIndex,
   priorNewsCandidates,
   sourceForUrl
 };

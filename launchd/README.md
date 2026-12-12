@@ -131,10 +131,12 @@ tail -f "$HOME/Library/Logs/DailyFinancialDashboard/dashboard.err.log"
 
 The exact browser-origin allowlist is a CORS boundary, not authentication. Origin-less command-line clients on the trusted LAN can call the read-only endpoints. Keep guest-to-primary-LAN routing blocked and never forward port `2210` from the WAN.
 
-After manually adding, removing, renaming, or changing the `sourceSymbol` of a dashboard ticker, restart the helper and verify the changed ticker before considering the dashboard complete:
+The ordered instrument list in `scripts/fetch_chart_data.js` owns ticker names and `sourceSymbol` mappings; generated Tape rows are observations, not acquisition configuration. Make identity changes in that list and adjust the embedded presentation group only when its membership changes. Regenerate observations through the normal staged dashboard workflow.
+
+When activating an added, removed, renamed, or changed-source instrument, restart the helper and verify the affected ticker before considering that activation complete:
 
 1. Run `launchctl kickstart -k "gui/$UID/com.scott.daily-financial-dashboard"`.
-2. Request `https://192.168.2.2:2210/api/market-refresh` and confirm the changed ticker has a non-empty series and no ticker-specific error.
+2. Request `https://192.168.2.2:2210/api/market-refresh` and confirm added/changed eligible tickers have non-empty series and no ticker-specific error; removed tickers must be absent. The Treasury curve and MOVE remain intentionally excluded from local refresh.
 
 Static dashboard validation does not prove that the already-running helper loaded new ticker support.
 

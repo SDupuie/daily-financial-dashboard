@@ -90,7 +90,17 @@ Options:
 
 function fetchJson(url, timeoutMs, headers = {}) {
   return new Promise((resolve, reject) => {
-    const req = https.get(url, {
+    let settled = false;
+    let response;
+    let req;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error instanceof Error ? error : new Error(String(error)));
+      if (response && !response.destroyed) response.destroy();
+      if (req && !req.destroyed) req.destroy();
+    };
+    req = https.get(url, {
       timeout: timeoutMs,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Daily-Financial-Dashboard/1.0',
@@ -102,12 +112,25 @@ function fetchJson(url, timeoutMs, headers = {}) {
         ...headers
       }
     }, (res) => {
+      response = res;
       let body = '';
+      res.on('error', fail);
+      res.on('aborted', () => fail(new Error('Response aborted before completion.')));
+      res.on('close', () => {
+        if (!res.complete) fail(new Error('Response closed before completion.'));
+      });
       res.setEncoding('utf8');
       res.on('data', (chunk) => {
+        if (settled) return;
         body += chunk;
       });
       res.on('end', () => {
+        if (settled) return;
+        if (!res.complete) {
+          fail(new Error('Response ended before completion.'));
+          return;
+        }
+        settled = true;
         if (res.statusCode < 200 || res.statusCode >= 300) {
           reject(new Error(`HTTP ${res.statusCode}: ${body.slice(0, 160).trim()}`));
           return;
@@ -123,7 +146,7 @@ function fetchJson(url, timeoutMs, headers = {}) {
     req.on('timeout', () => {
       req.destroy(new Error(`Timed out after ${timeoutMs}ms`));
     });
-    req.on('error', reject);
+    req.on('error', fail);
   });
 }
 
@@ -468,6 +491,25 @@ function validPriorDominance(dominance) {
     && dominanceValuesValid(dominance);
 }
 
+function carriedProviderBundle(symbol, prior, priorDominance, checkedAt, canonicalLastValidatedAt, reason) {
+  // TOTAL and dominance share one provider and must carry forward together.
+  if (!validPriorStat(prior, symbol) || (symbol === 'TOTAL' && !validPriorDominance(priorDominance))) return null;
+  const lastValidatedAt = String(prior.availability?.lastValidatedAt || canonicalLastValidatedAt).trim();
+  const availability = { status: 'carried_forward', reason, checkedAt };
+  return {
+    stat: {
+      ...prior,
+      availability: { ...availability, ...(lastValidatedAt ? { lastValidatedAt } : {}) }
+    },
+    ...(symbol === 'TOTAL' ? {
+      dominance: {
+        ...structuredClone(priorDominance),
+        availability: { ...availability, ...(canonicalLastValidatedAt ? { lastValidatedAt: canonicalLastValidatedAt } : {}) }
+      }
+    } : {})
+  };
+}
+
 function unavailableCryptoDominance(checkedAt, error = null) {
   return {
     availability: {
@@ -534,6 +576,7 @@ async function fetchCryptoStats(options = {}, dependencies = {}) {
   const stats = [];
   const details = {};
   const failures = [];
+  let carriedDominance;
   settled.forEach((result, index) => {
     const task = tasks[index];
     if (result.status === 'fulfilled') {
@@ -542,45 +585,19 @@ async function fetchCryptoStats(options = {}, dependencies = {}) {
       return;
     }
     failures.push({ provider: task.key, message: result.reason?.message || 'source unavailable' });
-    const prior = priorBySymbol.get(task.sym);
-    const lastValidatedAt = String(prior?.availability?.lastValidatedAt || canonical.lastValidatedAt).trim();
     // Partial refresh keeps independent cards fresh while marking only the
     // failed provider's prior card as carried-forward or unavailable.
-    const priorEligible = validPriorStat(prior, task.sym)
-      && (task.sym !== 'TOTAL' || validPriorDominance(canonical.dominance));
-    const stat = priorEligible
-      ? {
-        ...prior,
-        availability: {
-          status: 'carried_forward',
-          reason: 'source_refresh_failed',
-          checkedAt: checkedAt.toISOString(),
-          ...(lastValidatedAt ? { lastValidatedAt } : {})
-        }
-      }
-      : unavailableCryptoStat(task.sym, task.name, checkedAt, result.reason);
+    const carried = carriedProviderBundle(task.sym, priorBySymbol.get(task.sym), canonical.dominance,
+      checkedAt.toISOString(), canonical.lastValidatedAt, 'source_refresh_failed');
+    if (task.sym === 'TOTAL') carriedDominance = carried?.dominance;
+    const stat = carried?.stat || unavailableCryptoStat(task.sym, task.name, checkedAt, result.reason);
     stats.push(stat);
     details[task.key] = { source: 'Unavailable', stat };
   });
   const totalResult = settled[tasks.findIndex((task) => task.key === 'totalMarketCap')];
-  // CoinGecko owns both TOTAL and dominance; if that request fails, carry both
-  // forward together so dominance does not imply a fresher source than TOTAL.
-  let dominance = totalResult?.status === 'fulfilled'
+  const dominance = totalResult?.status === 'fulfilled'
     ? totalResult.value.dominance
-    : unavailableCryptoDominance(checkedAt, totalResult?.status === 'rejected' ? totalResult.reason : 'dominance unavailable');
-  if (totalResult?.status === 'rejected'
-    && validPriorStat(priorBySymbol.get('TOTAL'), 'TOTAL')
-    && validPriorDominance(canonical.dominance)) {
-    dominance = {
-      ...structuredClone(canonical.dominance),
-      availability: {
-        status: 'carried_forward',
-        reason: 'source_refresh_failed',
-        checkedAt: checkedAt.toISOString(),
-        ...(canonical.lastValidatedAt ? { lastValidatedAt: canonical.lastValidatedAt } : {})
-      }
-    };
-  }
+    : carriedDominance || unavailableCryptoDominance(checkedAt, totalResult?.status === 'rejected' ? totalResult.reason : 'dominance unavailable');
   return {
     fetchedAt: checkedAt.toISOString(),
     stats,
@@ -604,37 +621,16 @@ function buildCryptoStatsFallback(canonicalCrypto, checkedAt = new Date(), reaso
   // provider-isolated fetcher itself cannot run or validate.
   const priorBySymbol = new Map((Array.isArray(canonicalCrypto?.stats) ? canonicalCrypto.stats : [])
     .map((row) => [row?.sym, row]));
-  const totalEligible = validPriorStat(priorBySymbol.get('TOTAL'), 'TOTAL')
-    && validPriorDominance(canonicalCrypto?.dominance);
   const names = new Map([['F&G', 'Fear & Greed Index'], ['ALTSEASON', 'Altcoin Season Index'], ['TOTAL', 'Crypto Market Cap']]);
+  let carriedDominance;
   const stats = CRYPTO_STAT_SYMBOLS.map((symbol) => {
-    const prior = priorBySymbol.get(symbol);
-    return validPriorStat(prior, symbol) && (symbol !== 'TOTAL' || totalEligible)
-      ? {
-        ...prior,
-        availability: {
-          status: 'carried_forward',
-          reason,
-          checkedAt: timestamp,
-          ...(String(prior?.availability?.lastValidatedAt || canonicalLastValidatedAt).trim()
-            ? { lastValidatedAt: String(prior?.availability?.lastValidatedAt || canonicalLastValidatedAt).trim() }
-            : {})
-        }
-      }
-      : unavailableCryptoStat(symbol, names.get(symbol), checkedAt, reason);
+    const carried = carriedProviderBundle(symbol, priorBySymbol.get(symbol), canonicalCrypto?.dominance,
+      timestamp, canonicalLastValidatedAt, reason);
+    if (symbol === 'TOTAL') carriedDominance = carried?.dominance;
+    return carried?.stat || unavailableCryptoStat(symbol, names.get(symbol), checkedAt, reason);
   });
   const anyCarried = stats.some((row) => row.availability.status === 'carried_forward');
-  const dominance = totalEligible
-    ? {
-      ...structuredClone(canonicalCrypto.dominance),
-      availability: {
-        status: 'carried_forward',
-        reason,
-        checkedAt: timestamp,
-        ...(canonicalLastValidatedAt ? { lastValidatedAt: canonicalLastValidatedAt } : {})
-      }
-    }
-    : unavailableCryptoDominance(timestamp);
+  const dominance = carriedDominance || unavailableCryptoDominance(timestamp);
   return {
     fetchedAt: timestamp,
     stats: anyCarried ? stats : [],

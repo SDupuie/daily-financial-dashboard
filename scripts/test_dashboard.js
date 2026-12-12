@@ -5,15 +5,21 @@ const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const {
+  buildUnavailableChartData,
   compactChartPayload,
+  configuredChartRows,
   quoteRowFromSeries,
-  roundChartPayload
+  roundChartPayload,
+  runChart,
+  validateChartStagingPayload
 } = require('./fetch_chart_data');
 const {
   applyDashboardDataJson,
+  applyChartDataJson,
   commitDashboardCandidate,
   editorialStyleAdvisories,
   malformedEarningsEditorialFields,
+  mergeChartDataJson,
   parseArgs,
   patchDashboard,
   readJsonBlock,
@@ -26,7 +32,7 @@ const {
   evaluateNewsReviewEvidence,
   validateNewsReviewEvidence
 } = require('./editorial_review_contract');
-const { chicagoDateParts, scheduledNow } = require('./calendar_contract');
+const { chicagoDateParts, isIsoDateTime, scheduledNow } = require('./calendar_contract');
 const {
   finnhubApiKey,
   fullMarketClosure,
@@ -277,43 +283,57 @@ const malformedTapeQuotePublishedCases = [
 
 function chartSeriesFixture() {
   const quoteRevision = '2026-07-10T12:00:00.000Z';
-  return ['SPX', 'VCR', 'UST10Y'].map((ticker, index) => {
-    const dailyObservation = ticker === 'UST10Y';
-    const latest = 101 + index;
-    const previous = 100 + index;
-    return {
-      ticker,
-      name: `Fixture ${ticker}`,
-      section: 'tape',
-      sourceSymbol: dailyObservation ? 'TREASURY:10Y' : ticker,
-      quoteRevision,
-      source: dailyObservation ? 'U.S. Treasury Fiscal Data API' : 'Yahoo Finance Chart API',
-      dataKind: dailyObservation ? 'close' : 'ohlc',
-      priceOnly: dailyObservation,
-      noVolume: dailyObservation || ticker === 'SPX',
-      ...(dailyObservation ? { unit: 'percent_yield' } : {}),
-      quote: {
-        behavior: dailyObservation ? 'daily_observation' : 'session',
-        observedAt: dailyObservation ? '2026-07-10' : '2026-07-10T20:00:00.000Z',
-        last: latest,
-        previous,
-        ...(dailyObservation ? {} : { open: previous, high: latest + 1, low: previous - 1 })
-      },
-      bars: [
-        dailyObservation
-          ? { time: '2026-07-09', open: previous, high: previous, low: previous, close: previous }
-          : {
-            time: '2026-07-09', open: previous, high: previous + 1, low: previous - 1, close: previous,
-            ...(ticker === 'VCR' ? { volume: 1000 } : {})
-          },
-        dailyObservation
-          ? { time: '2026-07-10', open: latest, high: latest, low: latest, close: latest }
-          : {
-            time: '2026-07-10', open: previous, high: latest + 1, low: previous - 1, close: latest,
-            ...(ticker === 'VCR' ? { volume: 1100 } : {})
-          }
-      ]
+  // Keep only source/shape metadata from canonical charts; every quote, bar,
+  // yield-curve value and volume below is generated synthetic test data.
+  const canonical = readJsonBlock(fs.readFileSync(path.join(root, 'daily_financial_news.html'), 'utf8'), 'chart-data');
+  const templates = new Map(canonical.series.map((series) => [series.ticker, series]));
+  const curveDate = '2026-07-10';
+  return configuredChartRows().map((row, index) => {
+    const template = templates.get(row.ticker);
+    if (!template) throw new Error(`Missing canonical chart metadata template for ${row.ticker}`);
+    const { bars: _bars, quote: templateQuote, curvePoints: _curvePoints, comparisonCurves: _comparisonCurves, curveDate: _curveDate, realizedPrice: _realizedPrice, availability: _availability, ...metadata } = template;
+    const priceOnly = metadata.priceOnly;
+    const dailyObservation = templateQuote.behavior === 'daily_observation';
+    const curve = row.sourceSymbol === 'TREASURY:CURVE';
+    const latest = curve ? 4 : (metadata.unit === 'percent_yield' ? 4 + index / 100 : 100 + index);
+    const previous = curve ? 3.9 : latest - 0.5;
+    const volume = metadata.noVolume ? undefined : 1000 + index;
+    const makeBar = (time, close, prior = false) => ({
+      time,
+      open: priceOnly ? close : (prior ? close : previous),
+      high: priceOnly ? close : Math.max(close, previous) + 1,
+      low: priceOnly ? close : Math.min(close, previous) - 1,
+      close,
+      ...(volume === undefined ? {} : { volume: volume + (time === curveDate ? 1 : 0) })
+    });
+    const quote = {
+      behavior: templateQuote.behavior,
+      observedAt: dailyObservation ? curveDate : `${curveDate}T20:00:00.000Z`,
+      last: curve ? 10 : latest,
+      previous: curve ? 9 : previous,
+      ...(dailyObservation ? {} : { open: previous, high: latest + 1, low: Math.max(0.01, previous - 1) }),
+      ...(templateQuote.contractSymbol ? { contractSymbol: templateQuote.contractSymbol } : {})
     };
+    const series = {
+      ...metadata,
+      name: row.name,
+      ticker: row.ticker,
+      section: row.section,
+      sourceSymbol: row.sourceSymbol,
+      quoteRevision,
+      quote,
+      bars: [makeBar('2026-07-09', previous, true), makeBar(curveDate, latest)]
+    };
+    if (curve) {
+      const pointValue = (pointIndex, offset = 0) => 3 + pointIndex / 100 + offset;
+      series.curveDate = curveDate;
+      series.curvePoints = template.curvePoints.map((point, pointIndex) => ({ ...point, value: pointValue(pointIndex) }));
+      series.comparisonCurves = [
+        { label: '1M ago', date: '2026-06-10', points: template.comparisonCurves.find((item) => item.label === '1M ago').points.map((point, pointIndex) => ({ ...point, value: pointValue(pointIndex, -0.1) })) },
+        { label: '6M ago', date: '2026-01-10', points: template.comparisonCurves.find((item) => item.label === '6M ago').points.map((point, pointIndex) => ({ ...point, value: pointValue(pointIndex, -0.2) })) }
+      ];
+    }
+    return series;
   });
 }
 
@@ -437,6 +457,163 @@ function testTapeQuoteContract() {
     assert.equal(quote?.behavior, 'daily_observation');
     assert.match(quote.observedAt, /^\d{4}-\d{2}-\d{2}$/);
     assert.equal(['open', 'high', 'low'].some((field) => Object.hasOwn(quote, field)), false);
+  }
+}
+
+function testChartNamesAreBoundToConfiguredRoster() {
+  const { dashboard, chartData } = createDashboardValidationFixture();
+  const badSeries = chartData.series.find((series) => series.ticker === 'SPX');
+  badSeries.name = 'Legacy S&P label';
+  dashboard.tape.rows.find((row) => row.ticker === 'SPX').name = badSeries.name;
+  const errors = validateDashboardHtml(renderDashboardValidationFixture(dashboard, chartData), { validationMode: 'staged' }).errors;
+  assert.match(errors.join('\n'), /SPX\.name must be S&P 500/,
+    'Configured chart validation must reject a stale chart/Tape name pair.');
+}
+
+function makeChartRepairFixture(prefix, chartData) {
+  const dir = makeTemporaryDirectory(prefix);
+  const { dashboard } = createDashboardValidationFixture();
+  dashboard.tape.rows = chartData.availability?.status === 'unavailable'
+    ? [] : chartData.series.map(quoteRowFromSeries);
+  const html = renderDashboardValidationFixture(dashboard, chartData);
+  const args = {
+    dashboard: path.join(dir, 'dashboard.html'),
+    candidate: path.join(dir, 'candidate.html')
+  };
+  fs.writeFileSync(args.dashboard, html);
+  fs.writeFileSync(args.candidate, html);
+  return { dir, args };
+}
+
+async function testChartUnavailableRecoveryAndFocusedContracts() {
+  const freshFixture = createDashboardValidationFixture();
+  const unavailable = buildUnavailableChartData(new Date(FIXTURE_NOW));
+  const recovery = makeChartRepairFixture('dfd-chart-unavailable-recovery-', unavailable);
+  const freshPath = path.join(recovery.dir, 'fresh-chart.json');
+  const syntheticByTicker = new Map(chartSeriesFixture().map((series) => [series.ticker, series]));
+  const acquiredTickers = [];
+  await runChart([
+    '--input', recovery.args.dashboard, '--output', freshPath,
+    '--as-of', FIXTURE_NOW, '--days', '1826', '--delay-ms', '0'
+  ], {
+    now: new Date(FIXTURE_NOW),
+    fetchSeries: async (row) => {
+      acquiredTickers.push(row.ticker);
+      return structuredClone(syntheticByTicker.get(row.ticker));
+    },
+    fetchRealizedPriceOverlays: async () => new Map()
+  });
+  assert.deepEqual([...acquiredTickers].sort(), configuredChartRows().map((row) => row.ticker).sort(),
+    'Fresh acquisition from empty Tape observations must request every configured identity.');
+  const chartPreparation = runWithSectionFallback(
+    () => true,
+    () => buildUnavailableChartData(new Date(FIXTURE_NOW)),
+    {
+      label: 'Chart and Tape fixture',
+      readFresh: () => JSON.parse(fs.readFileSync(freshPath, 'utf8')),
+      validateFresh: (payload) => validateChartStagingPayload(payload, configuredChartRows()),
+      validateFallback: (payload) => validateChartStagingPayload(payload, configuredChartRows()),
+      buildUnavailable: () => buildUnavailableChartData(new Date(FIXTURE_NOW))
+    }
+  );
+  assert.equal(chartPreparation.error, null);
+  assert.equal(chartPreparation.payload.series.length, 45);
+  withScheduledNow(FIXTURE_NOW, () => applyChartDataJson({ ...recovery.args, applyChartDataJson: freshPath }));
+  const recoveredHtml = fs.readFileSync(recovery.args.candidate, 'utf8');
+  const recoveredChart = readJsonBlock(recoveredHtml, 'chart-data');
+  const recoveredData = readJsonBlock(recoveredHtml, 'dashboard-data');
+  assert.equal(recoveredChart.series.length, 45);
+  assert.deepEqual(recoveredChart.series.map((series) => series.ticker), configuredChartRows().map((row) => row.ticker));
+  assert.deepEqual(recoveredData.tape.rows.map((row) => row.ticker), configuredChartRows().map((row) => row.ticker));
+  assert.deepEqual(readJsonBlock(fs.readFileSync(recovery.args.dashboard, 'utf8'), 'dashboard-data').tape.rows, [],
+    'Focused recovery stages a candidate without writing the canonical dashboard.');
+
+  const repeatedFailure = makeChartRepairFixture('dfd-chart-unavailable-repeat-', unavailable);
+  const failedPath = path.join(repeatedFailure.dir, 'failed-chart.json');
+  let sourceFailure;
+  await assert.rejects(runChart([
+    '--input', repeatedFailure.args.dashboard, '--output', failedPath,
+    '--as-of', FIXTURE_NOW, '--days', '1826', '--delay-ms', '0'
+  ], {
+    now: new Date(FIXTURE_NOW),
+    fetchSeries: async () => { throw new Error('synthetic source failure'); },
+    fetchRealizedPriceOverlays: async () => new Map()
+  }), (error) => {
+    sourceFailure = error;
+    return /refresh failed and no validated embedded series/.test(error.message);
+  });
+  const failedPreparation = runWithSectionFallback(
+    () => { throw sourceFailure; },
+    () => buildUnavailableChartData(new Date(FIXTURE_NOW)),
+    {
+      label: 'Chart and Tape fixture',
+      validateFallback: (payload) => validateChartStagingPayload(payload, configuredChartRows()),
+      buildUnavailable: () => buildUnavailableChartData(new Date(FIXTURE_NOW))
+    }
+  );
+  assert.equal(failedPreparation.payload.availability.status, 'unavailable');
+  fs.writeFileSync(failedPath, JSON.stringify(failedPreparation.payload));
+  const siblingCrypto = readJsonBlock(fs.readFileSync(repeatedFailure.args.candidate, 'utf8'), 'dashboard-data').crypto;
+  withScheduledNow(FIXTURE_NOW, () => applyChartDataJson({ ...repeatedFailure.args, applyChartDataJson: failedPath }));
+  const failedHtml = fs.readFileSync(repeatedFailure.args.candidate, 'utf8');
+  assert.equal(readJsonBlock(failedHtml, 'chart-data').availability.status, 'unavailable');
+  assert.deepEqual(readJsonBlock(failedHtml, 'dashboard-data').tape.rows, [],
+    'A rejected acquisition remains unavailable through the controller and Apply.');
+  assert.deepEqual(readJsonBlock(failedHtml, 'dashboard-data').crypto, siblingCrypto,
+    'An all-source chart failure must leave sibling sections intact.');
+
+  for (const [label, change] of [
+    ['wrong-source', (series) => { series.sourceSymbol = 'AAPL'; }],
+    ['wrong-name', (series) => { series.name = 'Old label'; }]
+  ]) {
+    const invalidApply = makeChartRepairFixture(`dfd-chart-full-apply-${label}-`, unavailable);
+    const invalid = structuredClone(freshFixture.chartData);
+    change(invalid.series.find((series) => series.ticker === 'SPX'));
+    const invalidPath = path.join(invalidApply.dir, 'invalid.json');
+    fs.writeFileSync(invalidPath, JSON.stringify(invalid));
+    withScheduledNow(FIXTURE_NOW, () => applyChartDataJson({ ...invalidApply.args, applyChartDataJson: invalidPath }));
+    const invalidHtml = fs.readFileSync(invalidApply.args.candidate, 'utf8');
+    assert.equal(readJsonBlock(invalidHtml, 'chart-data').availability.status, 'unavailable',
+      `Full apply ${label} must fail open to the unavailable prior.`);
+    assert.deepEqual(readJsonBlock(invalidHtml, 'dashboard-data').tape.rows, []);
+  }
+
+  const mergeBase = makeChartRepairFixture('dfd-chart-subset-merge-', freshFixture.chartData);
+  const subset = structuredClone(freshFixture.chartData);
+  const spx = subset.series.find((series) => series.ticker === 'SPX');
+  spx.quoteRevision = '2026-07-10T12:01:00.000Z';
+  spx.quote.last += 1;
+  spx.quote.high += 1;
+  const lastBar = spx.bars.at(-1);
+  lastBar[2] += 1;
+  lastBar[4] += 1;
+  subset.generatedAt = spx.quoteRevision;
+  subset.series = [spx];
+  const subsetPath = path.join(mergeBase.dir, 'subset.json');
+  fs.writeFileSync(subsetPath, JSON.stringify(subset));
+  withScheduledNow(FIXTURE_NOW, () => mergeChartDataJson({ ...mergeBase.args, mergeChartDataJson: subsetPath }));
+  const mergedHtml = fs.readFileSync(mergeBase.args.candidate, 'utf8');
+  const mergedChart = readJsonBlock(mergedHtml, 'chart-data');
+  assert.deepEqual(mergedChart.series.map((series) => series.ticker), configuredChartRows().map((row) => row.ticker));
+  assert.equal(mergedChart.series.find((series) => series.ticker === 'SPX').quoteRevision, spx.quoteRevision);
+
+  for (const [label, change] of [
+    ['wrong-source', (series) => { series.sourceSymbol = 'AAPL'; }],
+    ['wrong-name', (series) => { series.name = 'Old label'; }]
+  ]) {
+    const invalidBase = makeChartRepairFixture(`dfd-chart-merge-${label}-`, freshFixture.chartData);
+    const invalid = structuredClone(subset);
+    invalid.series[0] = structuredClone(spx);
+    invalid.series[0].quoteRevision = '2026-07-10T12:02:00.000Z';
+    change(invalid.series[0]);
+    const invalidPath = path.join(invalidBase.dir, 'invalid.json');
+    fs.writeFileSync(invalidPath, JSON.stringify(invalid));
+    withScheduledNow(FIXTURE_NOW, () => mergeChartDataJson({ ...invalidBase.args, mergeChartDataJson: invalidPath }));
+    const invalidHtml = fs.readFileSync(invalidBase.args.candidate, 'utf8');
+    const carried = readJsonBlock(invalidHtml, 'chart-data');
+    assert.equal(carried.series.length, 45);
+    assert.equal(carried.availability.status, 'carried_forward', `${label} must trigger configured full-roster fallback.`);
+    assert.equal(carried.series.find((series) => series.ticker === 'SPX').name, 'S&P 500');
   }
 }
 
@@ -2609,10 +2786,14 @@ async function testActualDashboardStartsInBrowser() {
       const values = (ticker === 'XRP' ? [dates[0], dates.at(-2)] : [dates[0], dates.at(-40), dates.at(-4), dates.at(-2)]).map((time, point) => ({
         time, value: (index + 1) * 100 + point + 0.25
       }));
+      const checkedAt = realizedChartData.generatedAt;
+      assert.ok(isIsoDateTime(checkedAt), 'The realized-price fixture requires a valid generation clock.');
+      assert.ok(values.every((point) => point.time < new Date(checkedAt).toISOString().slice(0, 10)),
+        'Realized-price fixture observations must be completed UTC days before its check date.');
       series.realizedPrice = {
         asset: ticker.toLowerCase(), source: 'Coin Metrics Community API', sourceKey: 'coin_metrics_community',
         observedAt: values.at(-1).time, freshness: ticker === 'ETH' ? 'stale' : 'fresh',
-        checkedAt: '2026-10-01T12:00:00.000Z', values,
+        checkedAt, values,
         ...(ticker === 'ETH' ? { reason: 'source_refresh_failed' } : {})
       };
       if (ticker === 'BTC') {
@@ -2982,6 +3163,8 @@ async function main() {
     testSharedCalendarClockHelpers();
     await testScheduledMarketHolidayGate();
     testTapeQuoteContract();
+    testChartNamesAreBoundToConfiguredRoster();
+    await testChartUnavailableRecoveryAndFocusedContracts();
     testNewsReviewEvidenceDiagnosticsAndIsolation();
     testEditorialApplyAdvisories();
     testArchitectureSingleWriterAndCliBoundaries();

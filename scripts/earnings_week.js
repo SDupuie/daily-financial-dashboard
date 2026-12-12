@@ -5,15 +5,16 @@ const https = require('https');
 const path = require('path');
 const { atomicWriteJson } = require('./staging_writer');
 const { mapConcurrent, sleep, withRetry } = require('./fetch_concurrency');
-const { addDays, compareIsoDate, dateFromIso, displayDatesForRange, isIsoDate, isIsoDateTime } = require('./calendar_contract');
+const { addDays, compareIsoDate, dateFromIso, displayDatesForRange, isIsoDate } = require('./calendar_contract');
 const {
   attachReactions,
+  clearEarningsNarrative,
   combinedOutcome,
   computeEarningsSourceStatus,
   computeEarningsWeekCounts,
   earningsApiUsageDay,
   earningsCalendarRangeNeedsBuild,
-  earningsHasActual,
+  actualsObservedAtForRow,
   earningsNarrativeDispositions,
   earningsRowKey: rowKey,
   emptyEarningsApiUsage,
@@ -490,6 +491,7 @@ function sourceFor(value, source) {
 function fetchJson(url, args, headers = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
+    let failReceivedResponse = null;
     const req = https.get(url, {
       timeout: args.timeoutMs,
       headers: {
@@ -499,28 +501,31 @@ function fetchJson(url, args, headers = {}) {
       }
     }, (res) => {
       let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => body += chunk);
-      res.on('end', () => {
+      let settled = false;
+      const finish = (failure = '') => {
+        if (settled) return;
+        settled = true;
+        req.setTimeout(0);
+        if (failure) {
+          resolve({ ok: false, status: res.statusCode ?? 0, ms: Date.now() - started, headers: res.headers || {}, data: null, parseError: failure, bodyPreview: '' });
+          res.destroy();
+          return;
+        }
         let data = null;
         let parseError = '';
-        try {
-          data = JSON.parse(body);
-        } catch (error) {
-          parseError = error.message;
-        }
-        resolve({
-          ok: res.statusCode >= 200 && res.statusCode < 300 && !parseError,
-          status: res.statusCode,
-          ms: Date.now() - started,
-          headers: res.headers || {},
-          data,
-          parseError,
-          bodyPreview: parseError ? body.slice(0, 240) : ''
-        });
-      });
+        try { data = JSON.parse(body); } catch (error) { parseError = error.message; }
+        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300 && !parseError, status: res.statusCode, ms: Date.now() - started, headers: res.headers || {}, data, parseError, bodyPreview: parseError ? body.slice(0, 240) : '' });
+      };
+      failReceivedResponse = finish;
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { if (!settled) body += chunk; });
+      res.on('aborted', () => finish('response aborted before the body completed'));
+      res.on('error', (error) => finish(error.message || 'response error'));
+      res.on('end', () => finish(res.complete === false ? 'response ended before the body completed' : ''));
+      res.on('close', () => { if (!settled && !res.complete) finish('response closed before the body completed'); });
     });
     req.on('error', (error) => {
+      if (failReceivedResponse) return failReceivedResponse(error.message);
       resolve({
         ok: false,
         status: 0,
@@ -593,7 +598,8 @@ async function fetchEarningsApiCompanyRows(symbol, args, token, usage) {
   recordEarningsApiResponse(request, result);
   writeEarningsApiUsage(args.earningsApiUsage, usage);
   if (!result.ok) {
-    throw new Error(`EarningsAPI company refresh failed for ${symbol}: ${result.parseError || result.bodyPreview || `HTTP ${result.status}`}`);
+    const reason = result.parseError || result.bodyPreview || 'request failed';
+    throw new Error(`EarningsAPI company refresh failed for ${symbol}${result.status ? `: HTTP ${result.status}` : ''}: ${reason}`);
   }
   return (Array.isArray(result.data) ? result.data : []).map((row) => ({
     symbol: String(row?.symbol || row?.ticker || '').trim().toUpperCase(),
@@ -645,37 +651,6 @@ function deterministicSnapshot(row) {
   });
 }
 
-function actualsObservedAtForRefresh(currentRow, providerRow) {
-  if (!earningsHasActual(providerRow)) return '';
-  if (earningsHasActual(currentRow) && isIsoDateTime(currentRow.actualsObservedAt)) return currentRow.actualsObservedAt;
-  return isIsoDateTime(providerRow.actualsObservedAt) ? providerRow.actualsObservedAt : '';
-}
-
-function clearNarrative(row) {
-  const output = {
-    ...row,
-    outcome: {
-      ...row.outcome,
-      guide: '',
-      interpretation: ''
-    },
-    reaction: {
-      ...row.reaction,
-      note: ''
-    }
-  };
-  for (const field of ['guidanceDisposition', 'interpretationDisposition']) {
-    if (row.outcome?.[field]?.status === 'pending_review') output.outcome[field] = structuredClone(row.outcome[field]);
-    else delete output.outcome[field];
-  }
-  if (row.reaction?.commentaryDisposition?.status === 'pending_review') {
-    output.reaction.commentaryDisposition = structuredClone(row.reaction.commentaryDisposition);
-  } else {
-    delete output.reaction.commentaryDisposition;
-  }
-  return output;
-}
-
 function preserveNarrative(row, prior) {
   const output = {
     ...row,
@@ -724,13 +699,13 @@ function finalizeRow(row) {
   return output;
 }
 
-function applyFinnhubRefresh(row, providerRow) {
+function applyFinnhubRefresh(row, providerRow, observedAt) {
   if (!providerRow) return row;
   const eps = metricPayload(providerRow.eps, 'eps', {
     basis: row.eps?.basis || ''
   });
   const revenue = metricPayload(providerRow.revenue, 'revenue');
-  return finalizeRow({
+  const next = {
     ...row,
     reportTiming: providerRow.reportTiming,
     fiscalQuarter: providerRow.fiscalQuarter,
@@ -779,12 +754,17 @@ function applyFinnhubRefresh(row, providerRow) {
         }
       }
     }
-  });
+  };
+  const actualsObservedAt = actualsObservedAtForRow({ eps, revenue }, row, observedAt);
+  if (actualsObservedAt) next.actualsObservedAt = actualsObservedAt;
+  else delete next.actualsObservedAt;
+  return finalizeRow(next);
 }
 
-function applyZacksRefresh(row, providerRow) {
+function applyZacksRefresh(row, providerRow, observedAt) {
   if (!providerRow) return row;
-  const actualsObservedAt = actualsObservedAtForRefresh(row, providerRow);
+  const providerObservedAt = isIsoDateTime(providerRow.actualsObservedAt) ? providerRow.actualsObservedAt : observedAt;
+  const actualsObservedAt = actualsObservedAtForRow(providerRow, row, providerObservedAt);
   const next = {
     ...providerRow,
     outcome: {
@@ -823,13 +803,13 @@ function mergeFinnhubConflictCandidates(candidates, providerRow) {
   return [...withoutSameDate, candidate];
 }
 
-function applyEarningsApiCompanyRefresh(row, providerRow) {
+function applyEarningsApiCompanyRefresh(row, providerRow, observedAt) {
   if (!providerRow) return row;
   const eps = metricPayload(providerRow.eps, 'eps', {
     basis: row.eps?.basis || ''
   });
   const revenue = metricPayload(providerRow.revenue, 'revenue');
-  return finalizeRow({
+  const next = {
     ...row,
     reportTiming: providerRow.reportTiming,
     eps,
@@ -856,7 +836,11 @@ function applyEarningsApiCompanyRefresh(row, providerRow) {
         }
       }
     }
-  });
+  };
+  const actualsObservedAt = actualsObservedAtForRow({ eps, revenue }, row, observedAt);
+  if (actualsObservedAt) next.actualsObservedAt = actualsObservedAt;
+  else delete next.actualsObservedAt;
+  return finalizeRow(next);
 }
 
 function updateSummary(output) {
@@ -923,7 +907,7 @@ async function refreshEarningsResults(source, refreshData, options = {}) {
   assertRefreshSourceAudit(source);
   let output = JSON.parse(JSON.stringify(source));
   delete output.policy;
-  const asOf = options.asOf || new Date().toISOString();
+  const asOf = options.asOf || refreshData.asOf || new Date().toISOString();
   const targetKeys = new Set(refreshTargetRows(output, asOf).map(rowKey));
   const changedKeys = new Set();
   const earningsApiCompanyBySymbol = new Map(Object.entries(refreshData.earningsApiCompanyRowsBySymbol || {}));
@@ -934,11 +918,11 @@ async function refreshEarningsResults(source, refreshData, options = {}) {
     let next = row;
     const selectedSlate = row.sourceAudit?.selectedSources?.slate;
     if (selectedSlate === 'zacks') {
-      next = applyZacksRefresh(row, selectZacksRefreshRow(refreshData.zacksRows || [], row));
+      next = applyZacksRefresh(row, selectZacksRefreshRow(refreshData.zacksRows || [], row), asOf);
     } else if (selectedSlate === 'finnhub') {
-      next = applyFinnhubRefresh(row, selectFinnhubRefreshRow(refreshData.finnhubRows || [], row));
+      next = applyFinnhubRefresh(row, selectFinnhubRefreshRow(refreshData.finnhubRows || [], row), asOf);
     } else if (isSecondaryCalendarSlate(selectedSlate)) {
-      next = applyEarningsApiCompanyRefresh(row, selectCompanyRow(earningsApiCompanyBySymbol.get(row.symbol) || [], row));
+      next = applyEarningsApiCompanyRefresh(row, selectCompanyRow(earningsApiCompanyBySymbol.get(row.symbol) || [], row), asOf);
     }
     if (deterministicSnapshot(next) !== before) changedKeys.add(rowKey(row));
     return next;
@@ -972,7 +956,7 @@ async function refreshEarningsResults(source, refreshData, options = {}) {
     // Clearing is row-scoped: changed facts invalidate that row's narrative,
     // while untouched rows keep their existing reviewed copy and dispositions.
     output.rows = output.rows.map((row) => changedKeys.has(rowKey(row))
-      ? clearNarrative(row)
+      ? clearEarningsNarrative(row)
       : row);
     delete output.narrativeApply;
   }
@@ -1049,7 +1033,9 @@ async function fetchYahooReactionWithRetry(symbol, rows, source, args, fetchYaho
 }
 
 async function collectRefreshData(source, args, dependencies = {}) {
-  const targetRows = refreshTargetRows(source, args.asOf);
+  const asOf = args.asOf || new Date().toISOString();
+  args = { ...args, asOf };
+  const targetRows = refreshTargetRows(source, asOf);
   const zacksTargets = targetRows.filter((row) => row.sourceAudit?.selectedSources?.slate === 'zacks');
   const finnhubTargets = targetRows.filter((row) => row.sourceAudit?.selectedSources?.slate === 'finnhub');
   const earningsApiTargets = targetRows
@@ -1083,7 +1069,7 @@ async function collectRefreshData(source, args, dependencies = {}) {
       const zacksDays = await fetchZacksCalendar(zacksArgs);
       const gate = zacksGate(zacksDays, zacksArgs.displayDates);
       if (gate.ok) {
-        zacksRows = buildZacksRows(zacksDays, { observedAt: args.asOf });
+        zacksRows = buildZacksRows(zacksDays, { observedAt: asOf });
         for (const row of zacksTargets) {
           if (!selectZacksRefreshRow(zacksRows, row)) {
             addFailure([row], refreshFailure('zacks', 'provider_row_unavailable', 'Zacks returned no matching result row; prior Zacks row facts were retained.'));
@@ -1160,11 +1146,11 @@ async function collectRefreshData(source, args, dependencies = {}) {
 
   const yahooTargets = targetRows
     .map((row) => row.sourceAudit?.selectedSources?.slate === 'zacks'
-      ? applyZacksRefresh(row, selectZacksRefreshRow(zacksRows, row))
+      ? applyZacksRefresh(row, selectZacksRefreshRow(zacksRows, row), asOf)
       : row.sourceAudit?.selectedSources?.slate === 'finnhub'
-        ? applyFinnhubRefresh(row, selectFinnhubRefreshRow(finnhubRows, row))
+        ? applyFinnhubRefresh(row, selectFinnhubRefreshRow(finnhubRows, row), asOf)
         : isSecondaryCalendarSlate(row.sourceAudit?.selectedSources?.slate)
-        ? applyEarningsApiCompanyRefresh(row, selectCompanyRow(earningsApiCompanyRowsBySymbol[row.symbol] || [], row))
+        ? applyEarningsApiCompanyRefresh(row, selectCompanyRow(earningsApiCompanyRowsBySymbol[row.symbol] || [], row), asOf)
         : row)
     .filter(needsYahooReactionFetch);
   // Reaction fetches run only after actual EPS or revenue exists; estimates-only
@@ -1195,6 +1181,7 @@ async function collectRefreshData(source, args, dependencies = {}) {
   });
 
   return {
+    asOf,
     zacksRows,
     finnhubRows,
     earningsApiCompanyRowsBySymbol,
@@ -1223,7 +1210,7 @@ async function run(argv) {
   const source = readJson(args.input);
   const refreshData = await collectRefreshData(source, args);
   const result = await refreshEarningsResults(source, refreshData, {
-    asOf: args.asOf,
+    asOf: refreshData.asOf,
     outputPath: args.output
   });
   const outputErrors = validateEarningsWeekPayload(result.payload);

@@ -79,16 +79,44 @@ function tradingViewUrl(range) {
 
 function requestText(url, timeoutMs, headers = {}) {
   return new Promise((resolve, reject) => {
-    const request = https.get(url, { headers, timeout: timeoutMs }, (response) => {
+    let settled = false;
+    let response;
+    let request;
+    const retryableStatus = (status) => [408, 425, 429, 500, 502, 503, 504].includes(status);
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      const status = Number(response?.statusCode) || 0;
+      const failure = error instanceof Error ? error : new Error(String(error));
+      failure.status = status;
+      failure.headers = response?.headers || {};
+      failure.transient = status === 0 || (status >= 200 && status < 300) || retryableStatus(status);
+      reject(failure);
+      if (response && !response.destroyed) response.destroy();
+      if (request && !request.destroyed) request.destroy();
+    };
+    request = https.get(url, { headers, timeout: timeoutMs }, (res) => {
+      response = res;
       let body = '';
-      response.setEncoding('utf8');
-      response.on('data', (chunk) => { body += chunk; });
-      response.on('end', () => {
-        const status = Number(response.statusCode) || 0;
+      res.on('error', fail);
+      res.on('aborted', () => fail(new Error('TradingView calendar response aborted before completion.')));
+      res.on('close', () => {
+        if (!res.complete) fail(new Error('TradingView calendar response closed before completion.'));
+      });
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { if (!settled) body += chunk; });
+      res.on('end', () => {
+        if (settled) return;
+        if (!res.complete) {
+          fail(new Error('TradingView calendar response ended before completion.'));
+          return;
+        }
+        settled = true;
+        const status = Number(res.statusCode) || 0;
         if (status < 200 || status >= 300) {
           const error = new Error(`TradingView calendar request failed with HTTP ${status}.`);
           error.status = status;
-          error.headers = response.headers;
+          error.headers = res.headers;
           reject(error);
           return;
         }
@@ -98,12 +126,9 @@ function requestText(url, timeoutMs, headers = {}) {
     request.on('timeout', () => {
       const error = new Error('TradingView calendar request timed out.');
       error.transient = true;
-      request.destroy(error);
+      fail(error);
     });
-    request.on('error', (error) => {
-      error.transient = true;
-      reject(error);
-    });
+    request.on('error', fail);
   });
 }
 

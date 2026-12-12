@@ -133,7 +133,7 @@ function printHelp() {
 Options:
   --host 192.168.2.2       LAN address to bind
   --port, -p 2210          Local port to bind
-  --input PATH             Dashboard HTML to read for configured rows
+  --input PATH             Dashboard HTML to check and read prior observations
   --cert PATH              TLS certificate for HTTPS
   --key PATH               TLS private key for HTTPS
   --days N                 Force calendar days to refresh instead of auto tail sizing
