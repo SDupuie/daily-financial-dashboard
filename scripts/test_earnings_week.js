@@ -2193,6 +2193,45 @@ async function testResultRefreshDoesNotRebuildSlate() {
   assert.equal(result.payload.secondaryRecoveryCandidates.length, 0, 'Result refresh must not create a new secondary slate.');
 }
 
+async function testZacksResultRefreshObservationTimestamp() {
+  const asOf = '2026-01-06T18:00:00.000Z';
+  const pending = unknownTimingReactionRow();
+  delete pending.actualsObservedAt;
+  for (const metric of ['eps', 'revenue']) {
+    pending[metric] = { ...pending[metric], actual: null, surprisePercent: null, result: 'pending' };
+    pending.sourceAudit.zacks[metric] = { ...pending.sourceAudit.zacks[metric], actual: null, surprisePercent: null };
+    pending.sourceAudit.selectedSources[metric].actual = 'none';
+  }
+  pending.outcome.overall = 'pending';
+  pending.lifecycle = 'scheduled';
+  const source = {
+    schemaVersion: EARNINGS_WEEK_SCHEMA_VERSION,
+    generatedAt: '2026-01-06T12:00:00.000Z',
+    range: { from: '2026-01-05', to: '2026-01-09' },
+    rows: [pending],
+    summary: { counts: computeEarningsWeekCounts([pending]) },
+    outputPath: 'generated/earnings_week.json'
+  };
+  const sourceBefore = structuredClone(source);
+  assert.deepEqual(validateEarningsWeekPayload(source), []);
+  for (const providerTime of ['2026-01-06T15:00:00.000Z', 'invalid-provider-time', undefined]) {
+    const providerRow = unknownTimingReactionRow(providerTime);
+    const result = await refreshEarningsResults(source, { zacksRows: [providerRow] }, { asOf });
+    const row = result.payload.rows[0];
+    assert.equal(row.eps.actual, 1.1);
+    assert.equal(row.revenue.actual, 1100000000);
+    assert.equal(row.actualsObservedAt, providerTime === '2026-01-06T15:00:00.000Z' ? providerTime : asOf);
+    assert.deepEqual(validateEarningsWeekPayload(result.payload), []);
+
+    const later = await refreshEarningsResults(result.payload, {
+      zacksRows: [unknownTimingReactionRow('2026-01-07T15:00:00.000Z')]
+    }, { asOf: '2026-01-07T18:00:00.000Z' });
+    assert.equal(later.payload.rows[0].actualsObservedAt, row.actualsObservedAt,
+      'A later Zacks refresh must preserve the first actuals observation.');
+  }
+  assert.deepEqual(source, sourceBefore, 'Zacks refresh must not mutate the source week.');
+}
+
 async function testManualRecoverySourceAuditRepair() {
   const recovered = deterministicVerifiedWeekFixture();
   delete recovered.rows[0].sourceAudit;
@@ -2766,6 +2805,7 @@ async function main() {
   testResultRefreshWaitsForReportWindow();
   testClearEarningsNarrativePreservesOnlyPendingReview();
   await testResultRefreshDoesNotRebuildSlate();
+  await testZacksResultRefreshObservationTimestamp();
   await testManualRecoverySourceAuditRepair();
   await testYahooReactionFetchesSkipRowsWithoutActualsAndPreserveOrder();
   await testYahooReactionFetchRetriesMissingReactionWindow();

@@ -5,7 +5,7 @@ const https = require('https');
 const path = require('path');
 const { atomicWriteJson } = require('./staging_writer');
 const { mapConcurrent, sleep, withRetry } = require('./fetch_concurrency');
-const { addDays, compareIsoDate, dateFromIso, displayDatesForRange, isIsoDate } = require('./calendar_contract');
+const { addDays, compareIsoDate, dateFromIso, displayDatesForRange, isIsoDate, isIsoDateTime } = require('./calendar_contract');
 const {
   attachReactions,
   clearEarningsNarrative,
