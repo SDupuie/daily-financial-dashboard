@@ -291,7 +291,11 @@ function chartSeriesFixture() {
   return configuredChartRows().map((row, index) => {
     const template = templates.get(row.ticker);
     if (!template) throw new Error(`Missing canonical chart metadata template for ${row.ticker}`);
-    const { bars: _bars, quote: templateQuote, curvePoints: _curvePoints, comparisonCurves: _comparisonCurves, curveDate: _curveDate, realizedPrice: _realizedPrice, availability: _availability, ...metadata } = template;
+    const {
+      bars: _bars, quote: templateQuote, curvePoints: _curvePoints, comparisonCurves: _comparisonCurves,
+      curveDate: _curveDate, realizedPrice: _realizedPrice, availability: _availability,
+      historyStatus: _historyStatus, chartError: _chartError, ...metadata
+    } = template;
     const priceOnly = metadata.priceOnly;
     const dailyObservation = templateQuote.behavior === 'daily_observation';
     const curve = row.sourceSymbol === 'TREASURY:CURVE';
