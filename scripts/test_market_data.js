@@ -14,6 +14,7 @@ const {
   deriveQuoteRowsFromSeries,
   fetchFuture,
   fetchRealizedPriceOverlays,
+  fetchYahooSeries,
   finnhubQuoteBarFromPayload,
   futuresContractCandidates,
   parseYahooSeries,
@@ -29,6 +30,7 @@ const {
 const {
   buildAssetAllocationFallback,
   buildAssetAllocationSummaryFallback,
+  fetchPortfolioRows,
   validateAssetAllocationPortfolioPayload,
   validateAssetAllocationSummaryPayload
 } = require('./fetch_asset_allocation');
@@ -114,6 +116,15 @@ function futuresChartPayload(symbol, exchangeName, bars, overrides = {}) {
       error: null
     }
   };
+}
+
+function futuresQuotePayload(symbol, exchangeName, regularMarketTime, overrides = {}) {
+  const payload = futuresChartPayload(symbol, exchangeName, [], {
+    price: 101, time: regularMarketTime, previousClose: 90
+  });
+  // A chart-range close can differ from the contract's actual previous close.
+  Object.assign(payload.chart.result[0].meta, { previousClose: 100, ...overrides });
+  return payload;
 }
 
 function futuresBars(startIso, prices) {
@@ -238,6 +249,152 @@ async function testFuturesContractResolutionAndFallback() {
   const missingContract = structuredClone(staging);
   delete missingContract.futures[0].raw.contractSymbol;
   assert.match(validateFuturesPayload(missingContract).join('\n'), /contractSymbol/);
+}
+
+async function testIndexFuturesQuoteOnly() {
+  const specs = [
+    ['ES', 'CME'], ['NQ', 'CME'], ['YM', 'CBT'], ['RTY', 'CME']
+  ].map(([contractRoot, contractExchange]) => ({
+    symbol: `${contractRoot}=F`, contractRoot, contractExchange, label: contractRoot
+  }));
+  const fetchQuote = (spec, mode, runAt, { alias, first, second } = {}) => {
+    const [prior, active] = futuresContractCandidates(spec, runAt);
+    const time = runAt.getTime() / 1000 - 600;
+    const responses = new Map([
+      [spec.symbol, futuresQuotePayload(spec.symbol, spec.contractExchange, time, alias)],
+      [prior, futuresQuotePayload(prior, spec.contractExchange, time, first || { previousClose: 99 })],
+      [active, futuresQuotePayload(active, spec.contractExchange, time - 300, second)]
+    ]);
+    return fetchFuture(spec, { mode, delayMs: 0 }, runAt, prior, {
+      fetchFuturesPayload: async (symbol) => responses.get(symbol)
+    });
+  };
+  for (const [mode, time] of [['premarket', '12:30'], ['session', '20:30']]) {
+    const runAt = new Date(`2026-07-10T${time}:00Z`);
+    const futures = [];
+    for (const spec of specs) {
+      const row = await fetchQuote(spec, mode, runAt);
+      assert.equal(row.quoteOnly, true);
+      assert.ok(row.chartError);
+      assert.deepEqual(row.series, []);
+      assert.equal(row.raw.contractSymbol, futuresContractCandidates(spec, runAt)[1]);
+      assert.equal(row.raw.regularMarketTime, runAt.getTime() / 1000 - 900);
+      assert.equal(row.raw.price, 101);
+      assert.deepEqual([row.raw.previousClose, row.raw.referencePrice, row.raw.delta, row.raw.pct], [100, 100, 1, 1]);
+      assert.equal(row.value, '+1.00%');
+      futures.push(row);
+    }
+    const withoutClose = await fetchQuote(specs[0], mode, runAt, {
+      first: { regularMarketPrice: 99 }, second: { previousClose: undefined }
+    });
+    assert.deepEqual([withoutClose.raw.previousClose, withoutClose.raw.referencePrice,
+      withoutClose.raw.delta, withoutClose.raw.pct], [null, null, null, null]);
+    assert.equal(withoutClose.value, '—');
+    const staging = { compiledAt: runAt.toISOString(), source: 'Yahoo Finance Chart API', mode, futures };
+    assert.deepEqual(validateFuturesPayload(staging), []);
+    assert.deepEqual(validateFuturesPayload({ ...staging, futures: [withoutClose, ...futures.slice(1)] }), []);
+    const dir = makeTemporaryDirectory('dfd-futures-snapshots-');
+    const recover = payload => chartData.recoverFuturesSnapshots(payload, dir);
+    const later = new Date(runAt.getTime() + 3 * 3600000);
+    const failed = chartData.buildUnavailableFuturesPayload(mode, later);
+    const chart = structuredClone(futures[1]);
+    delete chart.quoteOnly;
+    delete chart.chartError;
+    Object.assign(chart.raw, {
+      regularMarketTime: Math.min(chart.raw.regularMarketTime, Date.parse('2026-07-10T20:00:00Z') / 1000),
+      referenceLabel: mode === 'session' ? '4 PM ET close' : 'prior close', previousClose: 90, sessionOpen: 101
+    });
+    chart.series = Array.from({ length: 13 }, (_, i) => [chart.raw.regularMarketTime - (12 - i) * 300, 101]);
+    const mixed = { ...staging, futures: [withoutClose, chart, ...futures.slice(2)] };
+    assert.deepEqual(validateFuturesPayload(mixed), []);
+    assert.equal(recover(mixed), mixed);
+    const restored = recover(failed);
+    assert.deepEqual(validateFuturesPayload(restored), []);
+    assert.equal(restored.futures.length, 4);
+    for (const [i, row] of restored.futures.entries()) {
+      assert.equal(row.snapshotAt, staging.compiledAt);
+      assert.equal(row.quoteOnly, true);
+      assert.deepEqual(row.series, []);
+      assert.equal(row.raw.regularMarketTime, mixed.futures[i].raw.regularMarketTime);
+      assert.equal(row.raw.delta, mixed.futures[i].raw.delta);
+      assert.equal(row.raw.pct, mixed.futures[i].raw.pct);
+    }
+    assert.equal(restored.futures[1].raw.referenceLabel, chart.raw.referenceLabel);
+    assert.equal(restored.futures[1].raw.referencePrice, 100);
+    assert.deepEqual(recover(failed), restored, 'Recovery cannot renew the snapshot.');
+    const interrupted = structuredClone(staging);
+    const failure = { symbol: 'NQ=F', message: 'offline' };
+    interrupted.availability = {
+      status: 'partial', reason: 'source_refresh_failed', checkedAt: staging.compiledAt, failures: [failure]
+    };
+    interrupted.futures[1] = {
+      symbol: failure.symbol, label: 'Nasdaq Futures', value: 'Unavailable', body: failure.message,
+      availability: { status: 'unavailable', reason: 'source_refresh_failed', checkedAt: staging.compiledAt }
+    };
+    assert.deepEqual(validateFuturesPayload(interrupted), []);
+    const filled = recover(interrupted);
+    assert.equal(filled.availability, undefined);
+    assert.equal(filled.futures[0], interrupted.futures[0]);
+    assert.equal(filled.futures[1].snapshotAt, staging.compiledAt);
+    assert.deepEqual(validateFuturesPayload(filled), []);
+    assert.equal(recover(staging), staging, 'Fresh quotes take priority.');
+    assert.equal(recover(failed).futures[0].raw.delta, 1);
+    const opposite = mode === 'session' ? 'premarket' : 'session';
+    assert.deepEqual(recover(chartData.buildUnavailableFuturesPayload(opposite, later)).futures, []);
+    assert.deepEqual(recover(chartData.buildUnavailableFuturesPayload(mode, new Date('2026-07-13T21:00Z'))).futures, []);
+    const file = path.join(dir, `futures_${mode}_snapshots.json`);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    saved.snapshots['ES=F'].contractSymbol = 'NQU26.CME';
+    saved.snapshots['YM=F'].snapshotAt = '2026-07-14T12:00:00Z';
+    fs.writeFileSync(file, JSON.stringify(saved));
+    const partial = recover(failed);
+    assert.equal(partial.availability.status, 'partial');
+    assert.deepEqual(partial.availability.failures.map(item => item.symbol), ['ES=F', 'YM=F']);
+    assert.deepEqual(validateFuturesPayload(partial), []);
+    fs.writeFileSync(file, '{');
+    assert.equal(recover(failed), failed);
+    for (const invalid of [
+      { ...futures[0], quoteOnly: false },
+      { ...futures[0], series: [[runAt.getTime() / 1000, 101]] },
+      { ...withoutClose, raw: { ...withoutClose.raw, pct: 0 } }
+    ]) {
+      assert.ok(validateFuturesPayload({ ...staging, futures: [invalid, ...futures.slice(1)] }).length);
+    }
+  }
+
+  const runAt = new Date('2026-07-10T12:30:00Z');
+  const now = runAt.getTime() / 1000;
+  for (const [label, overrides] of [
+    ['ambiguous', { first: { previousClose: 100 } }],
+    ['different prices', { second: { regularMarketPrice: 102 } }],
+    ['different closes', { second: { previousClose: 98 } }],
+    ['more than five minutes apart', { second: { regularMarketTime: now - 901 } }],
+    ['stale alias', { alias: { regularMarketTime: now - 3601 }, second: { regularMarketTime: now - 3600 } }],
+    ['stale contract', { alias: { regularMarketTime: now - 3600 }, second: { regularMarketTime: now - 3601 } }],
+    ['future observation', { alias: { regularMarketTime: now + 1 }, second: { regularMarketTime: now + 1 } }],
+    ['wrong symbol', { second: { symbol: 'NQZ26.CME' } }],
+    ['wrong exchange', { alias: { exchangeName: 'CBT' } }],
+    ['wrong instrument', { second: { instrumentType: 'EQUITY' } }],
+    ['invalid price', { alias: { regularMarketPrice: 0 }, second: { regularMarketPrice: 0 } }],
+    ['string price', { alias: { regularMarketPrice: '101' }, second: { regularMarketPrice: '101' } }],
+    ['missing time', { second: { regularMarketTime: undefined } }]
+  ]) {
+    await assert.rejects(fetchQuote(specs[0], 'premarket', runAt, overrides), label);
+  }
+  await assert.rejects(fetchQuote(specs[0], 'premarket', new Date('2026-07-10T14:00:00Z')));
+  await assert.rejects(fetchQuote(specs[0], 'session', runAt));
+  await assert.rejects(fetchQuote(specs[0], 'session', new Date('2026-07-10T22:30:00Z')));
+
+  let outage;
+  await chartData.runFutures(['--premarket', '--delay-ms', '0', '--compact'], {
+    now: runAt, priorContracts: new Map(),
+    fetchFuturesPayload: async (symbol) => { throw new Error(`offline ${symbol}`); },
+    writeJson: (_file, payload) => { outage = payload; }
+  });
+  assert.equal(outage.availability.status, 'unavailable');
+  assert.deepEqual(outage.futures, []);
+  assert.deepEqual(outage.chartErrors.map((error) => error.symbol), specs.map((spec) => spec.symbol));
+  for (const failure of outage.chartErrors) assert.ok(failure.message.includes(`offline ${failure.symbol}`));
 }
 
 async function testStaleFuturesContractCannotRetainPriority() {
@@ -534,7 +691,10 @@ async function testCommodityCandidateValidationAndFallback() {
     assert.deepEqual(chartData.validateChartSeriesContract({ ...series, quoteRevision: endDate.toISOString() }, row).errors, []);
     assert.equal(series.quoteRevision, undefined, 'The caller must still own the final revision stamp.');
   };
-  assertValidSelection(await fetchCandidate(payload('GCQ26.CMX')), 'GCQ26.CMX');
+  const fresh = await fetchCandidate(payload('GCQ26.CMX'));
+  assertValidSelection(fresh, 'GCQ26.CMX');
+  assert.equal(fresh.quote.quoteOnly, undefined);
+  assert.equal(fresh.historyStatus, undefined);
   for (const [label, preferred] of [
     ['rejected', new Error('source rejected')],
     ['absent', undefined], ['null', null], ['primitive', 7], ['container', []],
@@ -564,6 +724,119 @@ async function testCommodityCandidateValidationAndFallback() {
     /explicit contract quote data was unavailable/);
   // Failure is per acquisition; a subsequent healthy ticker fetch is unaffected.
   assertValidSelection(await fetchCandidate(payload('GCQ26.CMX')), 'GCQ26.CMX');
+}
+
+async function testCommodityQuoteOnly() {
+  const startDate = new Date('2021-07-10T00:00:00Z');
+  const endDate = new Date('2026-07-10T20:30:00Z');
+  const time = Date.parse('2026-07-10T20:00:00Z') / 1000;
+  const rows = chartData.configuredChartRows();
+  const fetchQuote = (row, { priorSeries, daily, alias, first, second } = {}) => {
+    const [prior, active] = commodityContractCandidates(row.sourceSymbol, endDate);
+    const exchange = active?.split('.')[1];
+    const responses = new Map([
+      [row.sourceSymbol, futuresQuotePayload(row.sourceSymbol, exchange, time, alias)],
+      [prior, futuresQuotePayload(prior, exchange, time, first || { regularMarketPrice: 99 })],
+      [active, futuresQuotePayload(active, exchange, time - 60, second)]
+    ]);
+    return fetchYahooSeries(row, { delayMs: 0, yahooRateLimitRetries: 0 }, startDate, endDate, {
+      priorSeries,
+      fetchJson: async (url) => {
+        const { pathname, searchParams } = new URL(url);
+        const symbol = decodeURIComponent(pathname.split('/').at(-1));
+        if (daily && symbol === row.sourceSymbol && searchParams.get('interval') === '1d') return daily;
+        if (searchParams.get('interval') !== '5m' || searchParams.get('range') !== '1d') {
+          throw new Error('fixture daily history unavailable');
+        }
+        return responses.get(symbol);
+      }
+    });
+  };
+  const stage = (series) => ({
+    schemaVersion: 1,
+    generatedAt: endDate.toISOString(),
+    range: { days: 1826, startDate: '2021-07-10', endDate: '2026-07-10' },
+    series: [{ ...series, quoteRevision: endDate.toISOString() }]
+  });
+  for (const ticker of ['CL', 'GC', 'SI', 'HG', 'BZ', 'NG']) {
+    const row = rows.find((item) => item.ticker === ticker);
+    const series = await fetchQuote(row);
+    assert.equal(series.historyStatus, 'unavailable');
+    assert.ok(series.chartError);
+    assert.deepEqual(series.bars, []);
+    assert.equal(series.quote.quoteOnly, true);
+    assert.equal(series.quote.contractSymbol, commodityContractCandidates(row.sourceSymbol, endDate)[1]);
+    assert.equal(series.quote.observedAt, '2026-07-10T19:59:00.000Z');
+    assert.equal(series.quote.last, 101);
+    assert.equal(series.quote.previous, 100);
+    for (const key of ['open', 'high', 'low']) assert.ok(!(key in series.quote));
+    const payload = stage(series);
+    assert.deepEqual(validateChartStagingPayload(payload, [row]), []);
+    const compact = compactChartPayload(payload);
+    assert.deepEqual(compact.series[0].bars, []);
+    assert.deepEqual(compact.series[0].quote, series.quote);
+    const tape = quoteRowFromSeries(compact.series[0]);
+    assert.deepEqual([tape.last, tape.previous, tape.delta, tape.pct], ['101.00', '100.00', '+1.00', '+1.00%']);
+    assert.deepEqual([tape.open, tape.high, tape.low], ['—', '—', '—']);
+  }
+
+  const gold = rows.find((row) => row.ticker === 'GC');
+  const daily = yahooDailyPayload('GC=F', chartSeries().bars, { instrumentType: 'FUTURE', exchangeName: 'CMX' });
+  const fresh = await fetchQuote(gold, { daily });
+  assert.equal(fresh.quote.quoteOnly, true);
+  assert.equal(fresh.historyStatus, undefined);
+  assert.deepEqual(fresh.bars.map((bar) => bar.time), ['2026-07-09', '2026-07-10']);
+  assert.deepEqual(validateChartStagingPayload(stage(fresh), [gold]), []);
+  const priorSeries = chartSeries({
+    ...gold,
+    quoteRevision: '2026-07-09T21:00:00.000Z',
+    bars: [
+      { time: '2026-07-08', open: 95, high: 97, low: 94, close: 96 },
+      { time: '2026-07-09', open: 96, high: 98, low: 95, close: 97 }
+    ],
+    quote: {
+      behavior: 'futures', contractSymbol: 'GCQ26.CMX', observedAt: '2026-07-09',
+      last: 97, previous: 96, open: 96, high: 98, low: 95
+    }
+  });
+  const retained = await fetchQuote(gold, { priorSeries, second: { previousClose: null } });
+  assert.equal(retained.historyStatus, 'retained');
+  assert.deepEqual(retained.bars, priorSeries.bars);
+  assert.equal(retained.quote.contractSymbol, 'GCV26.CMX');
+  assert.equal(retained.quote.last, 101);
+  assert.equal(retained.quote.previous, null);
+  assert.deepEqual(validateChartStagingPayload(stage(retained), [gold]), []);
+  const laterMerge = { ...stage(retained), generatedAt: '2026-07-10T23:00:00Z' };
+  assert.deepEqual(validateChartStagingPayload(laterMerge, [gold]), [], 'A focused merge must preserve unchanged quote revisions.');
+  const tape = quoteRowFromSeries(retained);
+  assert.deepEqual([tape.previous, tape.delta, tape.pct, tape.open, tape.high, tape.low], ['—', '—', '—', '—', '—', '—']);
+  const badHistory = await fetchQuote(gold, { priorSeries: { ...priorSeries, bars: priorSeries.bars.slice(0, 1) } });
+  assert.equal(badHistory.historyStatus, 'unavailable');
+  assert.deepEqual(badHistory.bars, []);
+  for (const invalid of [
+    { ...retained, historyStatus: 'unavailable' },
+    { ...retained, bars: [] },
+    { ...retained, quote: { ...retained.quote, open: 100 } },
+    { ...retained, quote: { ...retained.quote, observedAt: '2026-07-10T19:29:59Z' } },
+    { ...retained, quote: { ...retained.quote, contractSymbol: 'GCQ25.CMX' } },
+    { ...retained, quote: { ...retained.quote, contractSymbol: 'GC=F' } }
+  ]) {
+    assert.ok(validateChartStagingPayload(stage(invalid), [gold]).length);
+  }
+  for (const overrides of [
+    { first: { regularMarketPrice: 101 } },
+    { second: { previousClose: 99 } },
+    { second: { regularMarketTime: time - 301 } },
+    { alias: { regularMarketTime: time - 1801 }, second: { regularMarketTime: time - 1801 } },
+    { second: { exchangeName: 'NYM' } }
+  ]) {
+    await assert.rejects(fetchQuote(gold, { priorSeries, ...overrides }));
+  }
+  const sol = rows.find((row) => row.ticker === 'SOL');
+  const solPayload = yahooDailyPayload('SOL-USD', [], { last: 101, observedAt: time, timeZone: 'UTC' });
+  await assert.rejects(fetchYahooSeries(sol, { delayMs: 0 }, startDate, endDate, {
+    fetchJson: async () => solPayload
+  }), /usable daily OHLC/);
 }
 
 function testChartSeriesOwnsDerivedQuoteRows() {
@@ -1115,6 +1388,109 @@ async function testRealizedPriceRevisionAndCoreFallback() {
   assert.equal(snapshots.at(-1).availability, undefined, 'Supplemental failure does not mark core price history partial.');
 }
 
+async function testAssetAllocationPriceFallback() {
+  const now = new Date('2026-12-15T02:00:00Z'); // Monday evening in Chicago
+  const history = [
+    { date: '2026-11-30', close: 100, adjusted_close: 96 },
+    { date: '2026-12-11', close: 110, adjusted_close: 100 },
+    { date: '2026-12-14', close: 112, adjusted_close: 112 }
+  ];
+  const calls = [];
+  const options = {
+    eodhdApiKey: 'private-test-key',
+    finnhubApiKey: '',
+    async fetchJson(url) {
+      const { hostname, pathname, searchParams } = new URL(url);
+      const ticker = pathname.split('/').at(-1).split('.')[0];
+      calls.push(hostname === 'eodhd.com' ? pathname : `${hostname.split('.')[0]} ${ticker}`);
+      if (pathname === '/api/user') return { apiRequests: 10, dailyRateLimit: 20, apiRequestsDate: '2026-12-15' };
+      if (pathname.startsWith('/api/eod/')) {
+        assert.equal(searchParams.get('to'), '2026-12-14');
+        if (ticker === 'DBC') return history.slice(0, -1);
+        if (ticker === 'GLD') throw new Error(url);
+        if (ticker === 'VNQ') return history.slice(1);
+        if (ticker === 'BOXX') return history.map((bar, i) => i === 1 ? { ...bar, close: null } : bar);
+        return history;
+      }
+      if (pathname === '/api/div/VWO.US') return [{ date: '2026-12-01', value: 1, currency: 'USD' }];
+      if (ticker === 'VWO') throw new Error('HTTP 503');
+      const payload = yahooDailyPayload(ticker, history.map(({ date }) => ({ time: date, close: 50 })), { last: 999 });
+      const chart = payload.chart.result[0];
+      chart.indicators.adjclose = [{ adjclose: [49, 50, 50] }];
+      if (ticker === 'VTI' || (ticker === 'VEA' && hostname.startsWith('query2'))) return payload;
+      if (ticker === 'DBC') chart.timestamp.pop();
+      else if (hostname.startsWith('query1')) chart.indicators.quote[0].close[2] = null;
+      else chart.indicators.adjclose[0].adjclose[2] = null;
+      if (ticker === 'IEF' && hostname.startsWith('query1')) {
+        chart.events = { dividends: {
+          current: { date: Date.parse('2026-12-01') / 1000, amount: 1 },
+          upcoming: { date: Date.parse('2026-12-18') / 1000, amount: 2 },
+          future: { date: Date.parse('2027-01-04') / 1000, amount: 3 }
+        } };
+      }
+      return payload;
+    }
+  };
+  const portfolio = await fetchPortfolioRows(options, { now });
+  assert.deepEqual(validateAssetAllocationPortfolioPayload(portfolio), []);
+  const [vti, vea, vwo, vnq, dbc, gld, ief, boxx] = portfolio.rows;
+  assert.equal(vti.priceValue, 50, 'Display the close that produced the changes, ignoring unrelated live metadata.');
+  assert.equal(vea.priceSource, 'Yahoo query2');
+  assert.deepEqual(calls.filter((call) => /VTI|VEA/.test(call)), ['query1 VTI', 'query1 VEA', 'query2 VEA']);
+  assert.equal(calls.filter((call) => call === '/api/user').length, 1);
+  assert.deepEqual(calls.filter((call) => call.startsWith('/api/div/')), ['/api/div/VWO.US']);
+  assert.equal(vwo.monthDivPerShareValue, 1);
+  assert.equal(ief.priceSource, 'EODHD');
+  assert.equal(ief.priceDate, '2026-12-14');
+  assert.match(ief.priceFailures[0], /query1.*close/);
+  assert.match(ief.priceFailures[1], /query2.*adjusted_close/);
+  assert.deepEqual([ief.price, ief.dailyPriceChange, ief.mtdPriceChange, ief.dailyTR, ief.mtdTR],
+    ['$112.00', '+$2.00', '+$12.00', '+12.00%', '+16.67%']);
+  assert.deepEqual([ief.monthDivPerShareValue, ief.upcomingCurrentMonthDividendsValue, ief.futureMonthDividendsValue], [1, 2, 3]);
+  for (const row of [vnq, dbc, gld, boxx]) assert.equal(row.availability.status, 'unavailable');
+  assert.equal(JSON.stringify(portfolio).includes(options.eodhdApiKey), false);
+
+  calls.length = 0;
+  const limited = await fetchPortfolioRows({ ...options, fetchJson: async (url) => {
+    if (url.includes('/api/user?')) return { apiRequests: 18, dailyRateLimit: 20, apiRequestsDate: '2026-12-15' };
+    return options.fetchJson(url);
+  } }, { now });
+  assert.equal(calls.filter((call) => call.startsWith('/api/eod/')).length, 1, 'Reserve one MOVE call across concurrent failures.');
+  assert.equal(limited.rows[0].priceSource, 'Yahoo query1');
+
+  calls.length = 0;
+  const intraday = await fetchPortfolioRows(options, { now: new Date('2026-12-14T18:00:00Z') });
+  assert.equal(intraday.rows[0].priceDate, '2026-12-14');
+  assert.equal(intraday.rows[6].availability.status, 'unavailable');
+  assert.equal(calls.some((call) => call.startsWith('/api/')), false, 'No EOD substitutes during the open session.');
+}
+
+async function testAssetAllocationHolidayGap() {
+  const calls = [];
+  const portfolio = await fetchPortfolioRows({
+    finnhubApiKey: 'fixture',
+    eodhdApiKey: 'fixture',
+    async fetchJson(url) {
+      const { hostname, pathname } = new URL(url);
+      calls.push(hostname);
+      if (hostname === 'finnhub.io') return {
+        exchange: 'US', timezone: 'America/New_York',
+        data: [{ atDate: '2027-01-01', eventName: 'New Year', tradingHour: '' }]
+      };
+      const payload = yahooDailyPayload(pathname.split('/').at(-1), [
+        { time: '2026-12-30', close: 99 }, { time: '2026-12-31', close: 100 }
+      ]);
+      payload.chart.result[0].indicators.adjclose = [{ adjclose: [99, 100] }];
+      return payload;
+    }
+  }, { now: new Date('2027-01-04T14:00:00Z') });
+  assert.equal(portfolio.availability, undefined);
+  assert.equal(portfolio.rows[0].priceDate, '2026-12-31');
+  assert.equal(portfolio.rows[0].mtdTRValue, 0);
+  assert.equal(calls.filter((host) => host === 'finnhub.io').length, 1);
+  assert.equal(calls.filter((host) => host !== 'query1.finance.yahoo.com').length, 1);
+}
+
 function testAssetAllocationStagingContracts() {
   const portfolio = {
     compiledAt: '2026-07-10T21:00:00.000Z',
@@ -1284,6 +1660,7 @@ async function testBuildMarketRefreshNormalizesAndIsolatesFailures() {
 async function main() {
   try {
     await testFuturesContractResolutionAndFallback();
+    await testIndexFuturesQuoteOnly();
     await testStaleFuturesContractCannotRetainPriority();
     await testPremarketFuturesUsesOneExplicitContract();
     testPriorFuturesContractIdentity();
@@ -1291,6 +1668,7 @@ async function main() {
     testQuoteMetadataContractAndProviderTimestamps();
     testCommodityContractQuoteSelection();
     await testCommodityCandidateValidationAndFallback();
+    await testCommodityQuoteOnly();
     testChartStagingFallbackAndIsolation();
     await testCurrentMarketFailuresStayIsolated();
     await testYahooRetriesHonorExplicitTransientFailures();
@@ -1298,6 +1676,8 @@ async function main() {
     testCompactChartBarsStayTupleEncoded();
     await testRealizedPriceSourceAndFallbackIsolation();
     await testRealizedPriceRevisionAndCoreFallback();
+    await testAssetAllocationPriceFallback();
+    await testAssetAllocationHolidayGap();
     testAssetAllocationStagingContracts();
     testLocalRefreshReadsOnlyEligibleRows();
     testLocalRefreshWindowAndOriginPolicy();

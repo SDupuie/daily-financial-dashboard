@@ -2411,6 +2411,7 @@ async function testActualDashboardStartsInBrowser() {
       earningsState = '',
       malformedTapeTicker = '',
       unavailableTape = false,
+      unavailableFutures = '',
       readMoreLinks = []
     } = {}) {
       const errors = [];
@@ -2437,6 +2438,12 @@ async function testActualDashboardStartsInBrowser() {
             && footer
             && footer.textContent.trim().length > 0;
         });
+        if (unavailableFutures) {
+          const board = page.locator('.futures-module-board');
+          assert.equal(await board.locator('[role="status"]').innerText(), `${unavailableFutures} data unavailable for this edition.`);
+          assert.equal(await board.locator('.future-card').count(), 0);
+          assert.equal(await page.locator('.futures-module-news .story:not(.is-empty)').count(), 3);
+        }
         for (const { selector, href, index = 0 } of readMoreLinks) {
           const link = page.locator(selector).nth(index);
           assert.equal(await link.count(), 1, `${selector}[${index}] must render.`);
@@ -2572,6 +2579,130 @@ async function testActualDashboardStartsInBrowser() {
     const overlayFixture = createDashboardValidationFixture();
     const canonicalChartData = readJsonBlock(recoverableHtml, 'chart-data');
     const canonicalObjectChartData = roundChartPayload(canonicalChartData);
+    const quoteCharts = structuredClone(canonicalChartData);
+    const gold = quoteCharts.series.find((series) => series.ticker === 'GC');
+    const silver = quoteCharts.series.find((series) => series.ticker === 'SI');
+    // Fixed history keeps this case independent of the latest published session or outage.
+    gold.bars = [
+      ['2026-12-30', 3540, 3560, 3530, 3550, 200],
+      ['2026-12-31', 3550, 3590, 3545, 3580, 240]
+    ];
+    gold.noVolume = false;
+    const observedAt = '2027-01-04T15:14:00Z';
+    gold.quote = {
+      behavior: 'futures', quoteOnly: true, contractSymbol: 'GCG27.CMX',
+      observedAt, last: 3600, previous: 3580
+    };
+    gold.historyStatus = 'retained';
+    gold.quoteRevision = '2027-01-04T15:15:00Z';
+    delete gold.availability;
+    silver.quote = { ...gold.quote, contractSymbol: 'SIH27.CMX', last: 42.25, previous: null };
+    silver.historyStatus = 'unavailable';
+    silver.quoteRevision = gold.quoteRevision;
+    silver.bars = [];
+    silver.noVolume = true;
+    delete silver.availability;
+    const historyDate = new Intl.DateTimeFormat('en-US', {
+      month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC'
+    }).format(new Date(gold.bars.at(-1)[0]));
+    for (const morning of [true, false]) {
+      const dashboard = structuredClone(overlayFixture.dashboard);
+      dashboard.tape.rows = structuredClone(recoverableData.tape.rows);
+      dashboard.masthead.edition = morning ? 'Morning Edition' : 'Afternoon Edition';
+      const module = dashboard.futuresModule;
+      module.sectionLabel = morning ? 'Before the Open' : 'After the Bell';
+      module.sectionTitle = morning ? 'Pre-Market Futures' : 'Session Futures';
+      const timestamp = morning ? '2026-12-31T13:44:00Z' : '2026-07-10T20:19:00Z';
+      const contracts = morning ? ['ESH27.CME', 'NQH27.CME', 'YMH27.CBT', 'RTYH27.CME']
+        : ['ESU26.CME', 'NQU26.CME', 'YMU26.CBT', 'RTYU26.CME'];
+      const prices = [7364, 27686.50, 50376, 2650.10];
+      const previous = [7391.50, null, 50315, 2663.50];
+      module.futures.forEach((row, index) => {
+        if (!morning && index === 3) return;
+        const price = prices[index];
+        const previousClose = previous[index];
+        const delta = previousClose === null ? null : price - previousClose;
+        const pct = delta === null ? null : delta / previousClose * 100;
+        row.label = ['S&P Futures', 'Nasdaq Futures', 'Dow Futures', 'Russell Futures'][index];
+        row.quoteOnly = true;
+        row.series = [];
+        row.dir = delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat';
+        row.value = pct === null ? '—' : `${pct.toFixed(2)}%`;
+        row.raw = { contractSymbol: contracts[index], price, previousClose, delta, pct, regularMarketTime: Date.parse(timestamp) / 1000 };
+      });
+      const savedAt = morning ? '2026-12-31T13:50:00Z' : '2026-07-10T20:25:00Z';
+      module.futures[1].snapshotAt = savedAt;
+      module.futures[2].snapshotAt = savedAt;
+      if (!morning) {
+        Object.assign(module.futures[2].raw, {
+          referenceLabel: '4 PM ET close', referencePrice: 50315, previousClose: 50200
+        });
+      }
+      const unavailableFile = path.join(recoverableDir, `dashboard-empty-futures-${morning ? 'morning' : 'afternoon'}.html`);
+      const unavailable = structuredClone(dashboard);
+      unavailable.futuresModule.futures = [];
+      unavailable.futuresModule.availability = { status: 'unavailable' };
+      fs.writeFileSync(unavailableFile, replaceJsonBlock(recoverableHtml, 'dashboard-data', JSON.stringify(unavailable)));
+      await assertDashboardStarts(unavailableFile, { unavailableFutures: module.sectionTitle });
+      const file = path.join(recoverableDir, `dashboard-quote-only-${morning ? 'morning' : 'afternoon'}.html`);
+      const html = replaceJsonBlock(recoverableHtml, 'dashboard-data', JSON.stringify(dashboard));
+      fs.writeFileSync(file, replaceJsonBlock(html, 'chart-data', JSON.stringify(quoteCharts)));
+      for (const width of [390, 1280]) {
+        const page = await browser.newPage({ viewport: { width, height: 900 }, timezoneId: 'America/Los_Angeles' });
+        const errors = [];
+        try {
+          page.on('pageerror', (error) => errors.push(error.message));
+          await page.route('https://192.168.2.2:2210/api/market-refresh', (route) => route.fulfill({ status: 204, body: '' }));
+          await page.goto(pathToFileURL(file).href);
+          const board = page.locator('.futures-module-board');
+          await board.waitFor();
+          const cards = board.locator('.future-card');
+          assert.equal(await cards.count(), 4);
+          assert.equal(await board.locator('.future-spark').count(), morning ? 0 : 1);
+          assert.equal(await cards.nth(3).locator('.future-spark').count(), morning ? 0 : 1);
+          assert.equal(await cards.first().locator('.future-contract').innerText(), contracts[0].split('.')[0]);
+          assert.equal(await cards.first().locator('.value').innerText(), '7,364.00');
+          assert.equal(await cards.first().locator('.future-change.down').innerText(), '-27.50 (-0.37%)');
+          assert.equal(await cards.nth(2).locator('.future-change.up').innerText(), '+61.00 (+0.12%)');
+          assert.deepEqual(await cards.first().locator('p').allTextContents(), [
+            'Previous close 7,391.50', morning ? 'As of Dec 31, 7:44 AM CST' : 'As of Jul 10, 3:19 PM CDT'
+          ]);
+          assert.equal(await cards.nth(1).locator('.future-change').innerText(), '—');
+          const observed = morning ? 'As of Dec 31, 7:44 AM CST' : 'As of Jul 10, 3:19 PM CDT';
+          const saved = morning ? 'Saved Dec 31, 7:50 AM CST' : 'Saved Jul 10, 3:25 PM CDT';
+          assert.deepEqual(await cards.nth(1).locator('p').allTextContents(), ['Previous close —', observed, saved]);
+          assert.deepEqual(await cards.nth(2).locator('p').allTextContents(), [
+            morning ? 'Previous close 50,315.00' : '4 PM ET close 50,315.00', observed, saved
+          ]);
+          for (const colorScheme of ['light', 'dark']) {
+            await page.emulateMedia({ colorScheme });
+            await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme, colorScheme);
+            assert.ok(await board.locator('.quote-only').evaluateAll((items) => items.every((card) =>
+              card.scrollWidth <= card.clientWidth && card.scrollHeight <= card.clientHeight
+              && [...card.children].every((child) => child.scrollWidth <= child.clientWidth)
+            )), `Futures cards must fit at ${width}px in ${colorScheme} mode.`);
+          }
+          await page.locator('[data-tape-group-button="commodities"]').click();
+          const goldRow = page.locator('[data-tape-chart-row="GC"]').locator('..');
+          assert.equal(await goldRow.locator('.tape-last').textContent(), '3,600.00');
+          assert.deepEqual(await goldRow.locator('.tape-open, .tape-high, .tape-low').allTextContents(), ['—', '—', '—']);
+          assert.equal(await goldRow.locator('.tape-asof-button').innerText(), 'As of Jan 4, 9:14 AM CST');
+          await goldRow.locator('[data-tape-chart-button]').click();
+          const chart = page.locator('.tape-inline-chart-slot.is-open');
+          await chart.locator('canvas').first().waitFor();
+          assert.equal(await chart.locator('.tape-chart-note').innerText(), `Chart history through ${historyDate}`);
+          const silverRow = page.locator('[data-tape-chart-row="SI"]').locator('..');
+          assert.equal(await silverRow.locator('.tape-last').textContent(), '42.25');
+          assert.equal(await silverRow.locator('.tape-previous').textContent(), '—');
+          await silverRow.locator('[data-tape-chart-button]').click();
+          assert.match(await chart.locator('[role="status"]').innerText(), /Chart history unavailable/);
+          assert.equal(await chart.locator('canvas, [data-chart-range]').count(), 0);
+          assert.deepEqual(errors, []);
+        } finally {
+          await page.close();
+        }
+      }
+    }
     const overlayTickers = ['SPX', 'VCR', 'UST10Y', 'GC'];
     overlayFixture.dashboard.tape.rows = overlayTickers.map((ticker) => (
       structuredClone(recoverableData.tape.rows.find((row) => row.ticker === ticker))
@@ -2582,6 +2713,13 @@ async function testActualDashboardStartsInBrowser() {
         structuredClone(canonicalChartData.series.find((series) => series.ticker === ticker))
       ))
     };
+    const embeddedGold = overlayFixture.chartData.series.find((series) => series.ticker === 'GC');
+    Object.assign(embeddedGold, {
+      bars: gold.bars, noVolume: false, quoteRevision: '2026-12-31T21:01:00Z',
+      quote: { behavior: 'futures', contractSymbol: 'GCG27.CMX', observedAt: '2026-12-31T21:00:00Z',
+        last: 3580, previous: 3550, open: 3550, high: 3590, low: 3545 }
+    });
+    delete embeddedGold.historyStatus;
     const spxObservedAt = overlayFixture.chartData.series.find((series) => series.ticker === 'SPX').quote.observedAt;
     overlayFixture.dashboard.crypto.stats.find((row) => row.sym === 'F&G').availability = {
       status: 'carried_forward',
@@ -2773,6 +2911,24 @@ async function testActualDashboardStartsInBrowser() {
       assert.equal(await crypto.locator('.crypto-stat--sentiment [data-stale-info]').count(), 0);
       assert.equal(await crypto.locator('.crypto-stat--total').innerText(), totalBefore);
       assert.equal(await crypto.locator('.crypto-stat--altcoin-season').innerText(), altseasonBefore);
+
+      const localGold = { ...gold, historyStatus: 'unavailable', bars: [], noVolume: true };
+      overlayPayload = { schemaVersion: 1, generatedAt: gold.quoteRevision, series: [localGold] };
+      await overlayPage.reload();
+      await overlayPage.waitForFunction(() => document.querySelector('[data-local-refresh-indicator]')?.dataset.localRefreshState === 'live');
+      assert.equal(await tapeRow('GC').locator('.tape-last').textContent(), '3,600.00');
+      await overlayPage.locator('[data-tape-group-button="commodities"]').click();
+      await tapeRow('GC').locator('[data-tape-chart-button]').click();
+      assert.equal(await overlayPage.locator('.tape-chart-note').innerText(), `Chart history through ${historyDate}`);
+      const malformedGold = {
+        ...localGold, quoteRevision: '2027-01-04T15:16:00Z',
+        quote: { ...localGold.quote, last: 3700, contractSymbol: 'SIH27.CMX' }
+      };
+      overlayPayload = { schemaVersion: 1, generatedAt: malformedGold.quoteRevision, series: [malformedGold] };
+      await overlayPage.reload();
+      await overlayPage.waitForFunction(() => document.querySelector('[data-local-refresh-indicator]')?.dataset.localRefreshState === 'partial');
+      assert.match(await indicator.textContent(), /Quote integrity check failed: GC/);
+      assert.equal(await tapeRow('GC').locator('.tape-last').textContent(), '3,600.00');
     } finally {
       await overlayPage.close();
     }

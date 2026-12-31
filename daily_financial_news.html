@@ -1992,6 +1992,13 @@
       grid-template-columns: repeat(2, minmax(0, 1fr));
       grid-auto-rows: minmax(0, 1fr);
     }
+    .futures-unavailable {
+      grid-column: 1 / -1;
+      align-self: center;
+      text-align: center;
+      padding: var(--card-padding);
+      color: var(--muted);
+    }
     .futures-module-news {
       display: grid;
       gap: var(--gap-md);
@@ -2039,7 +2046,7 @@
     }
     .future-card.quote-only {
       grid-template-rows: auto auto auto auto auto;
-      align-content: center;
+      align-content: start;
       row-gap: 8px;
     }
     .future-contract {
@@ -2829,7 +2836,7 @@
       }
     }
     @media (max-width: 560px) {
-      .future-card.quote-only { padding: 14px 10px; }
+      .future-card.quote-only { padding: var(--card-padding) 10px; }
       .quote-only .future-card-label-row { align-items: start; flex-direction: column; margin-bottom: 0; }
       .quote-only .future-contract { margin-left: 0; }
       .future-card.quote-only p { font-size: 12px; text-wrap: balance; }
@@ -7631,7 +7638,12 @@
           if (item.quoteOnly === true) {
             const contract = String(raw.contractSymbol || '—').split('.')[0];
             const price = isFiniteChartNumber(raw.price) ? marketNumber(raw.price, 2) : '—';
-            const previous = isFiniteChartNumber(raw.previousClose) ? marketNumber(raw.previousClose, 2) : '—';
+            const chartClose = raw.referenceLabel === '4 PM ET close';
+            const reference = chartClose ? raw.referencePrice : raw.previousClose;
+            const previous = isFiniteChartNumber(reference) ? marketNumber(reference, 2) : '—';
+            const savedAt = typeof item.snapshotAt === 'string' ? new Date(item.snapshotAt) : null;
+            const saved = savedAt && Number.isFinite(savedAt.getTime())
+              ? marketObservationLabel(savedAt, true).replace(/\s/g, ' ') : '';
             const delta = isFiniteChartNumber(raw.delta) ? signedMarketNumber(raw.delta) : '—';
             const pct = isFiniteChartNumber(raw.pct) ? signedMarketPct(raw.pct) : '—';
             return `
@@ -7639,8 +7651,9 @@
                 <div class="future-card-label-row"><div class="label">${esc(item.label)}</div><span class="future-contract">${esc(contract)}</span></div>
                 <div class="value">${price}</div>
                 <div class="future-change ${tone(item.dir)}">${previous === '—' ? '—' : `${delta} (${pct})`}</div>
-                <p>Previous close ${previous}</p>
+                <p>${chartClose ? '4 PM ET close' : 'Previous close'} ${previous}</p>
                 <p>As of ${esc(futuresQuoteTime(item) || '—')}</p>
+                ${saved ? `<p>Saved ${esc(saved)}</p>` : ''}
               </div>
             `;
           }
@@ -7652,7 +7665,7 @@
               <div class="future-chart">${sparkline(Array.isArray(item.series) ? item.series : [], item.dir, raw.referencePrice ?? raw.previousClose)}</div>
             </div>
           `;
-        }).join('');
+        }).join('') || `<div class="futures-unavailable" role="status">${esc(sectionTitle)} data unavailable for this edition.</div>`;
 
         const stories = (Array.isArray(futuresModule.stories) ? futuresModule.stories : [])
           .filter(renderSafeStoryCard)

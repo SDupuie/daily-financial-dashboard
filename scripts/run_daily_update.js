@@ -12,6 +12,7 @@ const {
   compactChartPayload,
   configuredChartRows,
   deriveQuoteRowsFromSeries,
+  recoverFuturesSnapshots,
   roundChartPayload,
   validateChartStagingPayload,
   validateFuturesPayload
@@ -2303,8 +2304,7 @@ async function main() {
   }
 
   const futuresMode = args.windowMode === 'afternoon' ? 'session' : 'premarket';
-  // Futures reads only the prior explicit-contract identity from this canonical
-  // input; its displayed and reference prices remain current-run source data.
+  // Try fresh charts and quotes first. Resolve any remaining gaps after validation.
   const futuresArgs = [
     'scripts/fetch_chart_data.js',
     'futures',
@@ -2324,10 +2324,9 @@ async function main() {
       buildUnavailable: () => buildUnavailableFuturesPayload(futuresMode, checkedAt)
     }
   );
-  args.futuresPayload = futuresPreparation.payload;
+  args.futuresPayload = recoverFuturesSnapshots(futuresPreparation.payload, GENERATED_DIR);
   if (futuresPreparation.error) {
-    args.futuresFallbackPayload = futuresPreparation.fallback;
-    reportSectionFallback('Futures', 'unavailable', futuresPreparation.error);
+    reportSectionFallback('Futures', args.futuresPayload.futures.length ? 'recovered' : 'unavailable', futuresPreparation.error);
   }
 
   const chartCommandArgs = ['scripts/fetch_chart_data.js', '--input', args.sourceDashboard, '--as-of', checkedAt.toISOString()];

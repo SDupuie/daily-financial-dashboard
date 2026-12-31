@@ -4,8 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
-const { isIsoDate, isIsoDateTime } = require('./calendar_contract');
-const { withRetry } = require('./fetch_concurrency');
+const { addDays, chicagoDateParts, isIsoDate, isIsoDateTime } = require('./calendar_contract');
+const { envFileValue, fetchFinnhubMarketHolidays, finnhubApiKey, fullMarketClosure } = require('./market_calendar');
 const { atomicWriteJson } = require('./staging_writer');
 const { singleScriptBlockById } = require('./dashboard_script_blocks');
 
@@ -16,8 +16,6 @@ const DEFAULT_INPUT = path.resolve(process.cwd(), 'daily_financial_news.html');
 const DEFAULT_REFRESH_URL = 'http://127.0.0.1:2200/api/asset-market-data';
 const DEFAULT_EXPORT_PATH = '/Users/Scott/Projects/Asset Allocation Dashboard/exports/daily-tape-summary.json';
 const DASHBOARD_TIME_ZONE = 'America/Chicago';
-const YAHOO_ASSET_RETRIES = 1;
-const YAHOO_ASSET_RETRY_DELAY_MS = 500;
 
 // Staging helper only: computes instrument-level ETF data and imports one
 // sanitized portfolio summary. It never imports tactical allocation logic.
@@ -155,9 +153,9 @@ function utcDate(year, monthIndex, day) {
   return new Date(Date.UTC(year, monthIndex, day));
 }
 
-function chartUrl(symbol, period1, period2) {
+function chartUrl(host, symbol, period1, period2) {
   const encoded = encodeURIComponent(symbol);
-  return `https://query1.finance.yahoo.com/v8/finance/chart/${encoded}?period1=${period1}&period2=${period2}&interval=1d&events=div`;
+  return `https://${host}.finance.yahoo.com/v8/finance/chart/${encoded}?period1=${period1}&period2=${period2}&interval=1d&events=div%2Csplits&includeAdjustedClose=true&includePrePost=false`;
 }
 
 function fetchJson(url, timeoutMs) {
@@ -313,61 +311,44 @@ function dateText(date) {
   return date.toISOString().slice(0, 10);
 }
 
-function positiveNumberOrNull(value) {
-  if (value === null || value === undefined || value === '') return null;
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? number : null;
-}
-
-function yahooPriceRow(result, index) {
-  const timestamps = result?.timestamp || [];
-  const adjCloses = result?.indicators?.adjclose?.[0]?.adjclose || [];
-  const closes = result?.indicators?.quote?.[0]?.close || [];
-  const timestamp = Number(timestamps[index]);
-  if (!Number.isFinite(timestamp)) return null;
-  const price = positiveNumberOrNull(adjCloses[index]);
-  const close = positiveNumberOrNull(closes[index]);
-  return {
-    date: dayText(timestamp),
-    timestamp,
-    price,
-    close,
-    ok: price !== null && close !== null
-  };
-}
-
-function latestYahooPriceRow(result) {
-  const timestamps = result?.timestamp || [];
-  for (let index = timestamps.length - 1; index >= 0; index -= 1) {
-    const row = yahooPriceRow(result, index);
-    if (row) return row;
+function sessionDates(now, monthStart, holidays) {
+  const { isoDate, clockMinutes } = chicagoDateParts(now);
+  function session(date) {
+    while ([0, 6].includes(new Date(date).getUTCDay()) || (holidays && fullMarketClosure(holidays, date))) {
+      date = addDays(date, -1);
+    }
+    return date;
   }
-  return null;
+  const latest = session(clockMinutes < 8 * 60 + 30 ? addDays(isoDate, -1) : isoDate);
+  return [latest, session(addDays(latest, -1)), session(addDays(dateText(monthStart), -1))];
 }
 
-function validPriceRows(result) {
-  const timestamps = result?.timestamp || [];
-  return timestamps
-    .map((_timestamp, index) => yahooPriceRow(result, index))
-    .filter((row) => row?.ok)
-    .map(({ ok: _ok, ...row }) => row);
+function priceWindow(rows, dates) {
+  const byDate = new Map();
+  for (const row of rows) {
+    if (!isIsoDate(row.date) || row.date > dates[0] || byDate.has(row.date)) {
+      throw new Error('invalid, future or duplicate price date');
+    }
+    byDate.set(row.date, row);
+  }
+  // Never skip a missing session and silently compute a multi-day "daily" return.
+  return dates.map((date) => {
+    const row = byDate.get(date);
+    if (!row) throw new Error(`missing session ${date}`);
+    const missing = ['close', 'adjusted_close'].filter((key) => !Number.isFinite(row[key]) || row[key] <= 0);
+    if (missing.length) throw new Error(`${date} missing usable ${missing.join(' and ')}`);
+    return row;
+  });
 }
 
-function dividendEventsInRange(result, rangeStart, rangeEndExclusive) {
-  const events = result?.events?.dividends || {};
-  const startMs = rangeStart.getTime();
-  const endMs = rangeEndExclusive.getTime();
-  return Object.values(events).map((event) => {
-    const timestamp = Number(event?.date);
-    const amount = Number(event?.amount);
-    if (!Number.isFinite(timestamp) || !Number.isFinite(amount)) return null;
-    const eventMs = timestamp * 1000;
-    if (eventMs < startMs || eventMs >= endMs) return null;
-    return {
-      exDate: dayText(timestamp),
-      amount
-    };
-  }).filter(Boolean).sort((a, b) => a.exDate.localeCompare(b.exDate));
+function dividendEventsInRange(events, rangeStart, rangeEndExclusive) {
+  if (!Array.isArray(events)) throw new Error('invalid dividend response');
+  return events.map((event) => {
+    if (!isIsoDate(event?.date) || !Number.isFinite(event.value) || event.value < 0
+      || (event.currency && event.currency !== 'USD')) throw new Error('invalid dividend event');
+    return { exDate: event.date, amount: event.value };
+  }).filter(({ exDate }) => exDate >= dateText(rangeStart) && exDate < dateText(rangeEndExclusive))
+    .sort((a, b) => a.exDate.localeCompare(b.exDate));
 }
 
 function bucketDividendEvents(events, observationDate, currentMonthEnd) {
@@ -400,54 +381,44 @@ function pctChange(current, base) {
   return ((current / base) - 1) * 100;
 }
 
-function parseHolding(holding, payload, monthStart, now, currentMonthEnd, lookaheadEndExclusive) {
+function parseHolding(holding, payload, monthStart, now, currentMonthEnd, lookaheadEndExclusive,
+  dates = sessionDates(now, monthStart), events) {
   const result = payload?.chart?.result?.[0];
-  if (!result) {
-    throw new Error(`${holding.symbol} response did not include chart data`);
-  }
+  const rows = result.timestamp.map((timestamp, index) => ({
+    date: Number.isFinite(timestamp) ? dayText(timestamp) : null,
+    close: result.indicators?.quote?.[0]?.close?.[index],
+    adjusted_close: result.indicators?.adjclose?.[0]?.adjclose?.[index]
+  }));
+  return holdingRow(holding, priceWindow(rows, dates),
+    events ?? yahooDividends(result, monthStart, lookaheadEndExclusive), now, currentMonthEnd);
+}
 
-  const latestRaw = latestYahooPriceRow(result);
-  if (!latestRaw) {
-    throw new Error(`${holding.symbol} response did not include price timestamps`);
-  }
-  if (!latestRaw.ok) {
-    throw new Error(`${holding.symbol} latest Yahoo price row for ${latestRaw.date} is missing usable close or adjusted close`);
-  }
-  const prices = validPriceRows(result);
-  if (prices.length < 2) {
-    throw new Error(`${holding.symbol} response did not include enough adjusted-close history`);
-  }
+function yahooDividends(result, monthStart, lookaheadEndExclusive) {
+  const { dividends = {} } = result.events ?? {};
+  if (!dividends || typeof dividends !== 'object' || Array.isArray(dividends)) throw new Error('invalid Yahoo dividends');
+  return dividendEventsInRange(Object.values(dividends).map((event) => ({
+    date: Number.isFinite(event?.date) ? dayText(event.date) : null,
+    value: event?.amount
+  })), monthStart, lookaheadEndExclusive);
+}
 
-  const latest = prices[prices.length - 1];
-  const previous = prices[prices.length - 2];
-  const monthStartKey = monthStart.toISOString().slice(0, 10);
-  const priorMonthRows = prices.filter((row) => row.date < monthStartKey);
-  const currentMonthRows = prices.filter((row) => row.date >= monthStartKey);
-  const mtdBase = priorMonthRows[priorMonthRows.length - 1] || currentMonthRows[0] || previous;
-  // Fetch one month ahead so upcoming dividend cards can show context, but
-  // only ex-dates through observationDate enter current MTD dividend totals.
-  const dividendBuckets = bucketDividendEvents(
-    dividendEventsInRange(result, monthStart, lookaheadEndExclusive),
-    dashboardIsoDate(now),
-    dateText(currentMonthEnd)
-  );
+function holdingRow(holding, [latest, previous, mtdBase], events, now, currentMonthEnd) {
+  const dividendBuckets = bucketDividendEvents(events, dashboardIsoDate(now), dateText(currentMonthEnd));
   const dividends = dividendBuckets.current;
-  const dailyTRValue = pctChange(latest.price, previous.price);
-  const mtdTRValue = pctChange(latest.price, mtdBase.price);
+  const dailyTRValue = pctChange(latest.adjusted_close, previous.adjusted_close);
+  const mtdTRValue = pctChange(latest.adjusted_close, mtdBase.adjusted_close);
   const dailyPriceChangeValue = latest.close - previous.close;
   const mtdPriceChangeValue = latest.close - mtdBase.close;
   const monthDivPerShareValue = sumDividends(dividends);
   const upcomingCurrentMonthDividendsValue = sumDividends(dividendBuckets.upcoming);
   const futureMonthDividendsValue = sumDividends(dividendBuckets.future);
-  const metaPrice = Number(result?.meta?.regularMarketPrice);
-  const priceValue = Number.isFinite(metaPrice) ? metaPrice : latest.close;
-
   return {
     ticker: holding.symbol,
     sleeve: holding.sleeve,
     swatch: holding.swatch,
-    price: asPrice(priceValue),
-    priceValue,
+    priceDate: latest.date,
+    price: asPrice(latest.close),
+    priceValue: latest.close,
     dailyPriceChange: asSignedMoney(dailyPriceChangeValue),
     dailyPriceChangeValue,
     dailyTR: Number.isFinite(dailyTRValue) ? asPercent(dailyTRValue) : 'Unavailable',
@@ -467,17 +438,105 @@ function parseHolding(holding, payload, monthStart, now, currentMonthEnd, lookah
   };
 }
 
+// Share the holiday lookup and account allowance across the eight concurrent requests.
+function portfolioSources(args, now, monthStart) {
+  const get = args.fetchJson || fetchJson;
+  const dates = sessionDates(now, monthStart);
+  let calendar;
+  let allowance;
+  let key;
+
+  async function datesFor(available) {
+    if (dates.every((date) => available.includes(date))) return dates;
+    calendar ??= fetchFinnhubMarketHolidays(args.finnhubApiKey ?? finnhubApiKey(), {
+      requestJson: get, timeoutMs: args.timeoutMs
+    }).catch(() => null);
+    const holidays = await calendar;
+    return holidays ? sessionDates(now, monthStart, holidays) : dates;
+  }
+
+  async function request(endpoint, params) {
+    key ??= args.eodhdApiKey ?? (process.env.DASHBOARD_TEST_NO_API_CREDENTIALS === '1'
+      ? '' : process.env.EODHD_API_KEY || envFileValue('EODHD_API_KEY'));
+    if (!key) throw new Error('EODHD_API_KEY unavailable');
+    const query = new URLSearchParams({ ...params, fmt: 'json', api_token: key });
+    try {
+      return await get(`https://eodhd.com/api/${endpoint}?${query}`, args.timeoutMs);
+    } catch (error) {
+      // Authenticated URLs and response bodies must never enter dashboard diagnostics.
+      throw new Error(/^HTTP \d{3}$/.test(error.message) ? error.message : 'request failed');
+    }
+  }
+
+  async function checkAllowance() {
+    const { apiRequests, apiRequestsDate, dailyRateLimit } = await request('user');
+    const today = dateText(now);
+    if (!Number.isInteger(apiRequests) || apiRequests < 0 || !Number.isInteger(dailyRateLimit)
+      || !isIsoDate(apiRequestsDate) || apiRequestsDate > today) throw new Error('invalid account usage');
+    const used = apiRequestsDate === today ? apiRequests : 0;
+    return { remaining: dailyRateLimit - used - 1 }; // Leave one call for MOVE.
+  }
+
+  async function eodhd(symbol, from, dividends, lookaheadEndExclusive) {
+    allowance ??= checkAllowance();
+    const budget = await allowance;
+    const cost = dividends ? 1 : 2;
+    if (budget.remaining < cost) throw new Error('daily allowance reserved or exhausted');
+    budget.remaining -= cost;
+    const rows = await request(`eod/${symbol}.US`, { from, to: dates[0], period: 'd', order: 'a' });
+    if (!Array.isArray(rows)) throw new Error('invalid price response');
+    const prices = priceWindow(rows, await datesFor(rows.map((row) => row?.date)));
+    const events = dividends ?? dividendEventsInRange(await request(`div/${symbol}.US`, {
+      from: dateText(monthStart), to: addDays(dateText(lookaheadEndExclusive), -1)
+    }), monthStart, lookaheadEndExclusive);
+    return { prices, events };
+  }
+
+  return { get, datesFor, eodhd };
+}
+
 async function fetchHolding(holding, args, period1, period2, monthStart, now, currentMonthEnd, lookaheadEndExclusive) {
-  const fetchJsonFn = args.fetchJson || fetchJson;
-  return withRetry(async () => {
-    const payload = await fetchJsonFn(chartUrl(holding.symbol, period1, period2), args.timeoutMs);
-    return parseHolding(holding, payload, monthStart, now, currentMonthEnd, lookaheadEndExclusive);
-  }, {
-    retries: YAHOO_ASSET_RETRIES,
-    delayMs: YAHOO_ASSET_RETRY_DELAY_MS,
-    sleep: args.sleep,
-    shouldRetryError: () => true
-  });
+  const sources = args.sources || portfolioSources(args, now, monthStart);
+  const { symbol } = holding;
+  const failures = [];
+  let dividends;
+  let closedEarly = false;
+  let split = false;
+  const { isoDate, clockMinutes } = chicagoDateParts(now);
+  for (const host of ['query1', 'query2']) {
+    try {
+      const payload = await sources.get(chartUrl(host, symbol, period1, period2), args.timeoutMs);
+      const result = payload?.chart?.result?.[0];
+      if (payload?.chart?.error || !Array.isArray(result?.timestamp) || !result.timestamp.length
+        || (result.meta?.symbol && result.meta.symbol !== symbol)) throw new Error('missing or mismatched chart');
+      const end = result.meta?.currentTradingPeriod?.regular?.end;
+      if (Number.isFinite(end) && dayText(end) === isoDate && end * 1000 <= now.getTime()) closedEarly = true;
+      const dates = await sources.datesFor(result.timestamp.map((ts) => Number.isFinite(ts) && dayText(ts)));
+      split ||= Object.values(result.events?.splits || {}).some((event) =>
+        dayText(event.date) > dates[2] && dayText(event.date) <= dates[0]);
+      const events = yahooDividends(result, monthStart, lookaheadEndExclusive);
+      if (!dividends || events.length) dividends = events;
+      const row = parseHolding(holding, payload, monthStart, now, currentMonthEnd, lookaheadEndExclusive, dates, dividends);
+      return { ...row, priceSource: `Yahoo ${host}`, ...(failures.length ? { priceFailures: failures } : {}) };
+    } catch (error) {
+      failures.push(`${host}: ${error.message}`);
+    }
+  }
+
+  try {
+    if (clockMinutes >= 8 * 60 + 30 && clockMinutes < 15 * 60 && !closedEarly
+      && (await sources.datesFor([]))[0] === isoDate) throw new Error('session still open');
+    if (split) throw new Error('unadjusted prices span a split');
+    const { prices, events } = await sources.eodhd(symbol, dayText(period1), dividends, lookaheadEndExclusive);
+    return {
+      ...holdingRow(holding, prices, events, now, currentMonthEnd),
+      priceSource: 'EODHD',
+      dividendSource: dividends ? 'Yahoo' : 'EODHD',
+      priceFailures: failures
+    };
+  } catch (error) {
+    throw new Error([...failures, `EODHD: ${error.message}`].join(' | '));
+  }
 }
 
 function readCanonicalPortfolio(input) {
@@ -527,10 +586,11 @@ async function fetchPortfolioRows(args, dependencies = {}) {
   const lookbackStart = utcDate(calendar.year, calendar.monthIndex - 1, 20);
   const period1 = Math.floor(lookbackStart.getTime() / 1000);
   const period2 = Math.floor(lookaheadEndExclusive.getTime() / 1000);
+  const sources = portfolioSources(args, now, monthStart);
   const settled = await Promise.allSettled(
     HOLDINGS.map((holding) => (dependencies.fetchHolding || fetchHolding)(
       holding,
-      args,
+      { ...args, sources },
       period1,
       period2,
       monthStart,
@@ -595,7 +655,8 @@ async function fetchPortfolioRows(args, dependencies = {}) {
   });
   return {
     compiledAt: now.toISOString(),
-    source: 'Yahoo Finance Chart API',
+    source: rows.some((row) => row.priceSource === 'EODHD')
+      ? 'Yahoo Finance Chart API + EODHD' : 'Yahoo Finance Chart API',
     month: currentMonth,
     rows,
     ...(failures.length ? {

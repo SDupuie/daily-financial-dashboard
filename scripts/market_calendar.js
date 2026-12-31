@@ -128,6 +128,7 @@ async function scheduledFullMarketClosure(isoDate, dependencies = {}) {
 }
 
 module.exports = {
+  envFileValue,
   fetchFinnhubMarketHolidays,
   finnhubApiKey,
   fullMarketClosure,

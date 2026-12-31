@@ -108,6 +108,41 @@ async function fetchYahooChartJson(urlForHost, args = {}, headers = {}) {
   }
   throw new Error(errors.join(' | '));
 }
+
+function freshFuturesTime(seconds, runAt) {
+  if (!Number.isSafeInteger(seconds)) return false;
+  const age = runAt.getTime() - seconds * 1000;
+  return age >= 0 && age <= 60 * 60 * 1000;
+}
+
+// Without bars, identify the active month by matching the alias snapshot.
+// Never price one contract against another, or use the range's chartPreviousClose.
+function matchingFuturesQuote(alias, exchange, aliasPayload, contracts, runAt) {
+  const read = (symbol, payload) => {
+    const meta = payload?.chart?.result?.[0]?.meta;
+    if (meta?.symbol !== symbol || meta.instrumentType !== 'FUTURE' || meta.exchangeName !== exchange
+      || !freshFuturesTime(meta.regularMarketTime, runAt)
+      || !Number.isFinite(meta.regularMarketPrice) || meta.regularMarketPrice <= 0) return null;
+    return {
+      symbol, price: meta.regularMarketPrice, regularMarketTime: meta.regularMarketTime,
+      previousClose: Number.isFinite(meta.previousClose) && meta.previousClose > 0 ? meta.previousClose : null
+    };
+  };
+  const active = read(alias, aliasPayload);
+  if (!active) throw new Error(`${alias} quote is stale or invalid`);
+  const matches = [];
+  for (const [symbol, payload] of contracts) {
+    const quote = read(symbol, payload);
+    if (quote && quote.price === active.price
+      && Math.abs(quote.regularMarketTime - active.regularMarketTime) <= 300
+      && (quote.previousClose === null || active.previousClose === null || quote.previousClose === active.previousClose)) {
+      matches.push(quote);
+    }
+  }
+  if (matches.length !== 1) throw new Error(`${alias} has no unique fresh contract match (${matches.length} matches)`);
+  return matches[0];
+}
+
 const TREASURY_CURVE_POINTS = [
   { label: '1M', field: 'BC_1MONTH', years: 1 / 12 },
   { label: '1.5M', field: 'BC_1_5MONTH', years: 1.5 / 12 },
@@ -177,8 +212,7 @@ function futuresContractCandidates(spec, runAt = new Date()) {
   ];
 }
 
-// Prior dashboard data contributes identity only. Every selected contract is
-// fetched again below; prior Futures prices are never carried into this run.
+// The published dashboard contributes identity only. Prepare handles saved quotes separately.
 function priorFuturesContracts(input) {
   try {
     const rows = readDashboardData(input)?.futuresModule?.futures;
@@ -295,7 +329,10 @@ function validateFuturesPayload(payload, { expectedMode = '' } = {}) {
       if (typeof row[field] !== 'string' || !row[field].trim()) errors.push(`${label}.${field} must be populated.`);
     }
     if (!['up', 'down', 'flat'].includes(row.dir)) errors.push(`${label}.dir must be up, down, or flat.`);
-    if (!Array.isArray(row.series) || !isUsableFuturesChart(row.series)) {
+    if (row.quoteOnly !== undefined && row.quoteOnly !== true) errors.push(`${label}.quoteOnly must be true when present.`);
+    if (row.quoteOnly === true) {
+      if (!Array.isArray(row.series) || row.series.length) errors.push(`${label}.series must be empty for a quote-only row.`);
+    } else if (!Array.isArray(row.series) || !isUsableFuturesChart(row.series)) {
       errors.push(`${label}.series must contain at least ${MIN_FUTURES_CHART_POINTS} chart points spanning ${MIN_FUTURES_CHART_SPAN_MINUTES} minutes.`);
     } else if (row.series.some((point) => !Array.isArray(point) || point.length < 2 || !Number.isFinite(point[0]) || !Number.isFinite(point[1]) || point[1] <= 0)) {
       errors.push(`${label}.series points must contain finite numeric times and positive prices.`);
@@ -304,13 +341,29 @@ function validateFuturesPayload(payload, { expectedMode = '' } = {}) {
       errors.push(`${label}.raw must be an object.`);
       continue;
     }
-    // This field is selection state for the next refresh, not permission to
-    // carry a prior row or prior price through Futures staging.
+    if (row.snapshotAt !== undefined && row.quoteOnly !== true) errors.push(`${label} snapshots must be quotes.`);
     if (!isExplicitFuturesContract(spec, row.raw.contractSymbol)) {
       errors.push(`${label}.raw.contractSymbol must identify an explicit ${spec.contractRoot} quarterly contract.`);
     }
     if (row.raw.instrumentType !== 'FUTURE') errors.push(`${label}.raw.instrumentType must be FUTURE.`);
     if (row.raw.exchangeName !== spec.contractExchange) errors.push(`${label}.raw.exchangeName must be ${spec.contractExchange}.`);
+    if (row.quoteOnly === true) {
+      const { price, previousClose, regularMarketTime, contractSymbol } = row.raw;
+      const runAt = new Date(payload.compiledAt);
+      if (!isOffsetIsoTimestamp(payload.compiledAt)
+        || !validIndexSnapshot(spec, row.raw, payload.mode, runAt, row.snapshotAt)) {
+        errors.push(`${label} invalid quote-only price, previousClose, contractSymbol or regularMarketTime.`);
+      } else {
+        const expected = indexQuoteRow(spec, { price, previousClose, regularMarketTime, symbol: contractSymbol }, payload.mode, row.chartError);
+        for (const field of ['dir', 'value', 'body']) {
+          if (row[field] !== expected[field]) errors.push(`${label}.${field} must match the quote.`);
+        }
+        for (const field of ['referencePrice', 'delta', 'pct', 'sessionDate']) {
+          if (row.raw[field] !== expected.raw[field]) errors.push(`${label}.raw.${field} must match the quote.`);
+        }
+      }
+      continue;
+    }
     for (const field of ['price', 'regularMarketTime', 'referencePrice', 'previousClose', 'delta', 'pct']) {
       if (!Number.isFinite(row.raw[field])) errors.push(`${label}.raw.${field} must be numeric.`);
     }
@@ -324,7 +377,7 @@ function validateFuturesPayload(payload, { expectedMode = '' } = {}) {
     if (Number.isFinite(row.raw.pct) && row.dir !== expectedDir) errors.push(`${label}.dir must match raw.pct.`);
   }
   const unavailableRows = payload.futures.filter((row) => row?.availability?.status === 'unavailable');
-  if (partial && unavailableRows.length === FUTURES.length) errors.push('Partial Futures staging must contain at least one available current-run row.');
+  if (partial && unavailableRows.length === FUTURES.length) errors.push('Partial Futures staging must contain at least one available row.');
   if (!partial && unavailableRows.length) errors.push('Unavailable Futures rows require partial section availability diagnostics.');
   if (partial && Array.isArray(payload.availability?.failures)) {
     const failedSymbols = new Set();
@@ -787,6 +840,52 @@ function parseFuture(spec, payload, args, referencePayload = null, runAt = new D
   };
 }
 
+function validIndexQuoteTime(seconds, runAt, mode) {
+  if (!freshFuturesTime(seconds, runAt) || isWeekendChicago(runAt)) return false;
+  if (mode === 'premarket') return seconds * 1000 <= premarketCutoff(runAt).getTime();
+  const open = easternCashOpen(runAt).getTime();
+  // Quotes may include the hour after the cash close, up to the 5 PM ET trading halt.
+  return seconds * 1000 >= open && seconds * 1000 <= open + 450 * 60_000;
+}
+
+function validIndexSnapshot(spec, raw, mode, runAt, snapshotAt) {
+  const { price, previousClose, regularMarketTime, contractSymbol } = raw;
+  if (!Number.isFinite(price) || price <= 0
+    || (previousClose !== null && (!Number.isFinite(previousClose) || previousClose <= 0))
+    || !futuresContractCandidates(spec, runAt).includes(contractSymbol)) return false;
+  if (snapshotAt === undefined) return validIndexQuoteTime(regularMarketTime, runAt, mode);
+  if (!isOffsetIsoTimestamp(snapshotAt)) return false;
+  const captured = new Date(snapshotAt);
+  const today = chicagoIsoDate(runAt.getTime() / 1000);
+  if (captured > runAt || chicagoIsoDate(captured.getTime() / 1000) !== today
+    || !Number.isSafeInteger(regularMarketTime) || regularMarketTime <= 0
+    || regularMarketTime * 1000 > captured.getTime() || chicagoIsoDate(regularMarketTime) !== today) return false;
+  // A chart can be fetched after its window closes. Test its last point against
+  // the chart cutoff, while a standalone quote must have been fresh at capture.
+  if (raw.referenceLabel === (mode === 'session' ? '4 PM ET close' : 'prior close')) {
+    const close = easternCashOpen(captured).getTime() + (mode === 'session' ? 390 : 0) * 60000;
+    return previousClose !== null && validIndexQuoteTime(regularMarketTime, new Date(Math.min(close, captured.getTime())), mode);
+  }
+  return raw.referenceLabel === undefined && validIndexQuoteTime(regularMarketTime, captured, mode);
+}
+
+function indexQuoteRow(spec, quote, mode, chartError) {
+  const { price, previousClose, regularMarketTime, symbol } = quote;
+  const delta = previousClose === null ? null : price - previousClose;
+  const pct = previousClose === null ? null : delta / previousClose * 100;
+  return {
+    symbol: spec.symbol, label: spec.label, quoteOnly: true, chartError, series: [],
+    value: pct === null ? '—' : signedPct(pct),
+    dir: delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat',
+    body: [`${numberFormat(2).format(price)} last`, delta === null ? 'Previous close unavailable' : `${signedNumber(delta)} vs previous close`, timeText(regularMarketTime)].join(' · '),
+    raw: {
+      contractSymbol: symbol, instrumentType: 'FUTURE', exchangeName: spec.contractExchange,
+      price, regularMarketTime, previousClose, referencePrice: previousClose, delta, pct,
+      ...(mode === 'session' ? { sessionDate: easternIsoDate(new Date(regularMarketTime * 1000)) } : {})
+    }
+  };
+}
+
 async function fetchFuture(spec, args, runAt = new Date(), priorContract = '', dependencies = {}) {
   const calendarCandidates = futuresContractCandidates(spec, runAt);
   const previousContract = calendarCandidates.includes(priorContract) ? priorContract : '';
@@ -858,11 +957,19 @@ async function fetchFuture(spec, args, runAt = new Date(), priorContract = '', d
     }
   }
 
-  throw new Error([...requestErrors, ...parseErrors].join(' | ') || `${spec.symbol} explicit contract data was unavailable`);
+  if (!eligibleContractPayloads.size) parseErrors.push(`${spec.symbol} no completed five-minute contract bars`);
+  const chartError = [...requestErrors, ...parseErrors].join(' | ');
+  try {
+    const quote = matchingFuturesQuote(spec.symbol, spec.contractExchange, aliasPayload, contractPayloads, runAt);
+    if (!validIndexQuoteTime(quote.regularMarketTime, runAt, args.mode)) throw new Error('quote outside edition window');
+    return indexQuoteRow(spec, quote, args.mode, chartError);
+  } catch (error) {
+    throw new Error(`${chartError} | ${error.message}`);
+  }
 }
 
 function futuresOutput(args, checkedAt, results, failures) {
-  if (failures.length === FUTURES.length) return buildUnavailableFuturesPayload(args.mode, checkedAt);
+  if (failures.length === FUTURES.length) return { ...buildUnavailableFuturesPayload(args.mode, checkedAt), chartErrors: failures };
   return {
     compiledAt: checkedAt.toISOString(),
     source: 'Yahoo Finance Chart API',
@@ -877,6 +984,67 @@ function futuresOutput(args, checkedAt, results, failures) {
     } : {}),
     futures: results
   };
+}
+
+// Called once by Prepare after validation, including when the fetch process failed.
+function recoverFuturesSnapshots(payload, directory) {
+  const { mode, compiledAt } = payload;
+  const runAt = new Date(compiledAt);
+  const file = path.join(directory, `futures_${mode}_snapshots.json`);
+  let saved;
+  try {
+    saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn(`Cannot read ${mode} snapshots: ${error.message}`);
+  }
+  const snapshots = {};
+  const failures = [];
+  let refreshed = false;
+  let recovered = false;
+  const rows = FUTURES.map((spec, index) => {
+    const row = payload.futures[index];
+    const prior = saved?.mode === mode && saved.snapshots?.[spec.symbol];
+    if (prior && prior.snapshotAt !== undefined && validIndexSnapshot(spec, prior, mode, runAt, prior.snapshotAt)) {
+      snapshots[spec.symbol] = prior;
+    }
+    if (row && !row.availability) {
+      const { contractSymbol, regularMarketTime, price, referencePrice } = row.raw;
+      const snapshot = {
+        contractSymbol, regularMarketTime, price, previousClose: referencePrice, snapshotAt: compiledAt,
+        ...(!row.quoteOnly ? { referenceLabel: row.raw.referenceLabel } : {})
+      };
+      if (!row.snapshotAt && validIndexSnapshot(spec, snapshot, mode, runAt, compiledAt)
+        && (!snapshots[spec.symbol] || regularMarketTime >= prior.regularMarketTime)) {
+        snapshots[spec.symbol] = snapshot;
+        refreshed = true;
+      }
+      return row;
+    }
+    const message = row?.availability?.message || payload.chartErrors?.find(item => item.symbol === spec.symbol)?.message || 'Source unavailable';
+    const snapshot = snapshots[spec.symbol];
+    if (!snapshot) {
+      failures.push({ symbol: spec.symbol, message });
+      return row || unavailableFutureRow(spec, new Error(message), runAt);
+    }
+    recovered = true;
+    const quote = indexQuoteRow(spec, { ...snapshot, symbol: snapshot.contractSymbol }, mode, message);
+    quote.snapshotAt = snapshot.snapshotAt;
+    if (snapshot.referenceLabel) quote.raw.referenceLabel = snapshot.referenceLabel;
+    return quote;
+  });
+  if (refreshed) {
+    try {
+      atomicWriteJson(file, { mode, snapshots });
+    } catch (error) {
+      console.warn(`Cannot save ${mode} snapshots: ${error.message}`);
+    }
+  }
+  if (!recovered) return payload;
+  const result = futuresOutput({ mode }, runAt, rows, failures);
+  const errors = validateFuturesPayload(result, { expectedMode: mode });
+  if (!errors.length) return result;
+  console.warn(`Ignoring invalid ${mode} recovery: ${errors.join(' ')}`);
+  return payload;
 }
 
 async function main(argv = process.argv.slice(2), dependencies = {}) {
@@ -944,6 +1112,7 @@ async function main(argv = process.argv.slice(2), dependencies = {}) {
     parseFuture,
     premarketCutoff,
     priorFuturesContracts,
+    recoverFuturesSnapshots,
     resolveFuturesContract,
     run: main,
     scheduledNow,
@@ -1705,12 +1874,19 @@ function validateChartSeriesContract(rawSeries, expectedRow = null, options = {}
     validateYieldCurvePointSet(errors, label, 'curvePoints', curvePoints);
     validateYieldCurveComparisons(errors, label, item, curvePoints);
   }
-  if (!Array.isArray(item.bars) || item.bars.length < 2) {
+  const quoteOnly = item.quote?.quoteOnly === true && COMMODITY_FUTURES.has(item.sourceSymbol);
+  if (item.quote?.quoteOnly !== undefined && !quoteOnly) errors.push(`${label}.quote.quoteOnly is reserved for commodity futures.`);
+  if (item.historyStatus !== undefined && (!quoteOnly || !['retained', 'unavailable'].includes(item.historyStatus))) {
+    errors.push(`${label}.historyStatus must identify retained or unavailable commodity history.`);
+  }
+  const noHistory = quoteOnly && item.historyStatus === 'unavailable';
+  if (noHistory && item.bars?.length !== 0) errors.push(`${label}.bars must be empty for unavailable history.`);
+  if (!Array.isArray(item.bars) || (!noHistory && item.bars.length < 2)) {
     errors.push(`${label}.bars must contain at least two daily bars.`);
     return { errors, warnings, series: item };
   }
   let previousTime = '';
-  const enforceRange = item.availability?.status !== 'carried_forward';
+  const enforceRange = item.availability?.status !== 'carried_forward' && item.historyStatus !== 'retained';
   const rangeStartDate = isIsoDate(options.rangeStartDate) ? options.rangeStartDate : '';
   const rangeEndDate = isIsoDate(options.rangeEndDate) ? options.rangeEndDate : '';
   for (const [barIndex, bar] of item.bars.entries()) {
@@ -1759,8 +1935,23 @@ function validateChartSeriesContract(rawSeries, expectedRow = null, options = {}
       }
       if (quote.contractSymbol !== undefined) errors.push(`${label}.quote.contractSymbol is only supported for futures.`);
     } else {
-      for (const key of ohlKeys) {
-        if (asStoredChartNumber(quote[key]) === null) errors.push(`${label}.quote.${key} must be a finite JSON number.`);
+      if (quoteOnly) {
+        if (ohlKeys.some((key) => quote[key] !== undefined)) errors.push(`${label}.quote must omit open/high/low for a quote-only snapshot.`);
+        if (!isChartQuoteRevision(quote.observedAt)) errors.push(`${label}.quote.observedAt must include the quote time.`);
+        if (item.availability?.status !== 'carried_forward' && isChartQuoteRevision(item.quoteRevision)) {
+          // A focused merge can advance the bundle cutoff without refreshing this ticker.
+          const cutoff = new Date(Math.min(Date.parse(item.quoteRevision), Date.parse(options.generatedAt || item.quoteRevision)));
+          if (!freshFuturesTime(Date.parse(quote.observedAt) / 1000, cutoff)) {
+            errors.push(`${label}.quote.observedAt is stale or after the requested cutoff.`);
+          }
+          if (Number.isFinite(cutoff.getTime()) && !commodityContractCandidates(item.sourceSymbol, cutoff).includes(quote.contractSymbol)) {
+            errors.push(`${label}.quote.contractSymbol must be eligible at the quote cutoff.`);
+          }
+        }
+      } else {
+        for (const key of ohlKeys) {
+          if (asStoredChartNumber(quote[key]) === null) errors.push(`${label}.quote.${key} must be a finite JSON number.`);
+        }
       }
       if ([quote.open, quote.high, quote.low, quote.last].every((value) => asStoredChartNumber(value) !== null)
         && (quote.high < Math.max(quote.open, quote.low, quote.last)
@@ -1773,7 +1964,7 @@ function validateChartSeriesContract(rawSeries, expectedRow = null, options = {}
         }
       }
       if (quote.behavior === 'futures') {
-        if ((quote.previous !== null || quote.contractSymbol !== undefined)
+        if ((quoteOnly || quote.previous !== null || quote.contractSymbol !== undefined)
           && !isExplicitCommodityContract(item.sourceSymbol, quote.contractSymbol)) {
           errors.push(`${label}.quote.contractSymbol must identify a supported explicit futures contract.`);
         }
@@ -1786,7 +1977,8 @@ function validateChartSeriesContract(rawSeries, expectedRow = null, options = {}
     const observationMatchesLatest = quote.behavior === 'futures'
       ? latestBarDate === observationDate || latestBarDate === nextIsoDate(observationDate)
       : latestBarDate === observationDate;
-    if (observationDate && isIsoDate(latestBarDate) && !observationMatchesLatest) {
+    if (observationDate && isIsoDate(latestBarDate) && !observationMatchesLatest
+      && !(quoteOnly && item.historyStatus === 'retained' && latestBarDate < observationDate)) {
       errors.push(`${label}.quote.observedAt must identify the latest chart bar date.`);
     }
     if (quote.behavior === 'daily_observation' && item.sourceSymbol !== 'TREASURY:CURVE'
@@ -1829,6 +2021,7 @@ function validateChartStagingPayload(payload, expectedRows = []) {
     const result = validateChartSeriesContract(item, expectedRow, {
       label,
       volumeDescription: 'staging',
+      generatedAt: payload.generatedAt,
       rangeStartDate,
       rangeEndDate
     });
@@ -2183,7 +2376,7 @@ function quoteRowFromSeries(item) {
   const isYield = item.unit === 'percent_yield';
   const isCurve = item.sourceSymbol === 'TREASURY:CURVE';
   const isCrypto = quote.behavior === 'crypto_utc';
-  const noOhl = quote.behavior === 'daily_observation';
+  const noOhl = quote.behavior === 'daily_observation' || quote.quoteOnly === true;
   const formatPrice = (value) => isCrypto ? formatCryptoPrice(value) : numberFormat(value, 2);
   const formattedDelta = delta === null ? unavailable
     : isCrypto ? formatCryptoDelta(delta, quote.last)
@@ -2215,8 +2408,64 @@ function deriveQuoteRowsFromSeries(series) {
   return (Array.isArray(series) ? series : []).map(quoteRowFromSeries);
 }
 
+async function commoditySnapshot(row, args, endDate, dependencies, dailyPayloads, errors) {
+  const alias = row.sourceSymbol;
+  const { exchange } = COMMODITY_FUTURES.get(alias);
+  const candidates = commodityContractCandidates(alias, endDate);
+  for (const host of YAHOO_HOSTS) {
+    const load = async (symbol) => {
+      if (args.delayMs) await (dependencies.sleep || sleep)(args.delayMs);
+      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=5m`;
+      return fetchYahooJsonWithRetry(url, args, {}, dependencies);
+    };
+    try {
+      const aliasPayload = await load(alias);
+      const contracts = new Map();
+      for (const symbol of candidates) {
+        try {
+          contracts.set(symbol, await load(symbol));
+        } catch (error) {
+          errors.push(`${host}/${symbol}: ${error.message}`);
+        }
+      }
+      const snapshot = matchingFuturesQuote(alias, exchange, aliasPayload, contracts, endDate);
+      const quote = {
+        behavior: 'futures', quoteOnly: true, contractSymbol: snapshot.symbol,
+        observedAt: new Date(snapshot.regularMarketTime * 1000).toISOString(),
+        last: snapshot.price, previous: snapshot.previousClose
+      };
+      // Even when explicit daily candles failed, the continuous chart may be healthy.
+      for (const [dailyHost, daily] of dailyPayloads) {
+        try {
+          const series = parseYahooSeries(row, daily, dailyHost, { quote });
+          assertFinnhubQuoteRepairFreshness(row, series, daily, { endDate });
+          const validation = validateChartSeriesContract({ ...series, quoteRevision: endDate.toISOString() }, row);
+          if (!validation.errors.length) return { ...series, chartError: errors.join(' | ') };
+          errors.push(`${dailyHost}: ${validation.errors.join(' ')}`);
+        } catch (error) {
+          errors.push(`${dailyHost}: ${error.message}`);
+        }
+      }
+      const prior = dependencies.priorSeries;
+      const retained = prior?.ticker === row.ticker && validateChartSeriesContract(prior, row);
+      const bars = retained && !retained.errors.length ? retained.series.bars : [];
+      const meta = aliasPayload.chart.result[0].meta;
+      return {
+        ...seriesBase(row), source: 'Yahoo Finance Chart API', sourceKey: 'yahoo_chart', fetchedFrom: host,
+        dataKind: 'ohlc', priceOnly: false, noVolume: !bars.some((bar) => bar.volume !== undefined),
+        currency: meta.currency || null, exchangeTimezoneName: meta.exchangeTimezoneName || null,
+        quote, bars, historyStatus: bars.length ? 'retained' : 'unavailable', chartError: errors.join(' | ')
+      };
+    } catch (error) {
+      errors.push(`${host}/${alias}: ${error.message}`);
+    }
+  }
+  throw new Error(errors.join(' | '));
+}
+
 async function fetchYahooSeries(row, args, startDate, endDate, dependencies = {}) {
   const errors = [];
+  const dailyPayloads = new Map();
   // Yahoo occasionally fails one chart host while the other is healthy, so keep both as equivalent fallbacks.
   for (const host of YAHOO_HOSTS) {
     try {
@@ -2228,6 +2477,7 @@ async function fetchYahooSeries(row, args, startDate, endDate, dependencies = {}
       );
       let series;
       if (COMMODITY_FUTURES.has(row.sourceSymbol)) {
+        dailyPayloads.set(host, payload);
         const candidates = commodityContractCandidates(row.sourceSymbol, endDate);
         const priorContract = String(dependencies.priorSeries?.quote?.contractSymbol || '');
         if (isExplicitCommodityContract(row.sourceSymbol, priorContract) && !candidates.includes(priorContract)) {
@@ -2284,6 +2534,9 @@ async function fetchYahooSeries(row, args, startDate, endDate, dependencies = {}
       errors.push(`${host}: ${error.message}`);
       if (args.delayMs) await sleep(args.delayMs);
     }
+  }
+  if (COMMODITY_FUTURES.has(row.sourceSymbol)) {
+    return commoditySnapshot(row, args, endDate, dependencies, dailyPayloads, errors);
   }
   throw new Error(errors.join(' | '));
 }
@@ -2828,6 +3081,7 @@ module.exports = {
     parseFuture: futuresModule.parseFuture,
     premarketCutoff: futuresModule.premarketCutoff,
   priorFuturesContracts: futuresModule.priorFuturesContracts,
+  recoverFuturesSnapshots: futuresModule.recoverFuturesSnapshots,
   resolveCommodityContract,
   resolveFuturesContract: futuresModule.resolveFuturesContract,
     scheduledNow: futuresModule.scheduledNow,
